@@ -1,0 +1,414 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Dosyalari olustur
+        run: |
+          mkdir -p Niko && cd Niko
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Niko"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.niko.asistan"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.niko.asistan"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("com.alphacephei:vosk-android:0.3.47")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <application android:label="Niko" android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".NikoService" android:exported="false"
+                      android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/niko/asistan
+          cat > app/src/main/java/com/niko/asistan/Commands.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.camera2.CameraManager
+          import android.os.BatteryManager
+          import android.provider.AlarmClock
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          class Commands(private val ctx: Context) {
+              private val torchOn = booleanArrayOf(false)
+
+              private val sayilar = mapOf(
+                  "bir" to 1, "iki" to 2, "üç" to 3, "dört" to 4, "beş" to 5, "altı" to 6,
+                  "yedi" to 7, "sekiz" to 8, "dokuz" to 9, "on" to 10, "on bir" to 11, "on iki" to 12,
+                  "on üç" to 13, "on dört" to 14, "on beş" to 15, "on altı" to 16, "on yedi" to 17,
+                  "on sekiz" to 18, "on dokuz" to 19, "yirmi" to 20, "yirmi bir" to 21,
+                  "yirmi iki" to 22, "yirmi üç" to 23)
+
+              fun run(c: String): String {
+                  val tr = Locale("tr", "TR")
+                  return when {
+                      c.isBlank() -> "Efendim, buradayım."
+                      "saat kaç" in c -> "Saat " + SimpleDateFormat("HH:mm", tr).format(Date()) + "."
+                      "bugün" in c && ("gün" in c || "tarih" in c) ->
+                          "Bugün " + SimpleDateFormat("d MMMM EEEE", tr).format(Date()) + "."
+                      "fener" in c || "ışık" in c ->
+                          if ("kapat" in c) torch(false) else torch(true)
+                      "pil" in c || "şarj" in c -> {
+                          val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                          "Pilin yüzde " + bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + "."
+                      }
+                      "alarm" in c -> alarm(c)
+                      "merhaba" in c || "selam" in c -> "Selam! Nasılsın bugün?"
+                      "nasılsın" in c -> "İyiyim, seninle konuşmak güzel. Sen nasılsın?"
+                      "teşekkür" in c || "sağ ol" in c -> "Rica ederim, her zaman."
+                      "adın" in c || "kimsin" in c -> "Ben Niko, senin çevrimdışı arkadaşınım."
+                      else -> "Bunu henüz yapamıyorum ama öğrenebilirim."
+                  }
+              }
+
+              private fun torch(on: Boolean): String = try {
+                  val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  val id = cm.cameraIdList.first()
+                  cm.setTorchMode(id, on)
+                  if (on) "Fener açıldı." else "Fener kapandı."
+              } catch (e: Exception) { "Fenere ulaşamadım." }
+
+              private fun alarm(c: String): String {
+                  // "yedi buçuğa alarm kur", "7 30 alarm", "sabah altıya alarm"
+                  val digits = Regex("(\\d{1,2})\\D+(\\d{2})").find(c)
+                  var h = -1; var m = 0
+                  if (digits != null) { h = digits.groupValues[1].toInt(); m = digits.groupValues[2].toInt() }
+                  else {
+                      val kelime = sayilar.keys.sortedByDescending { it.length }
+                          .firstOrNull { Regex("\\b$it(y[ae]|[ae])?\\b").containsMatchIn(c) }
+                      if (kelime != null) { h = sayilar[kelime]!!; if ("buçuk" in c) m = 30 }
+                      else Regex("(\\d{1,2})").find(c)?.let { h = it.groupValues[1].toInt() }
+                  }
+                  if (h !in 0..23) return "Alarmı kaça kuracağımı anlayamadım."
+                  val i = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                      putExtra(AlarmClock.EXTRA_HOUR, h); putExtra(AlarmClock.EXTRA_MINUTES, m)
+                      putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  ctx.startActivity(i)
+                  return "Alarm saat %02d:%02d için kuruldu.".format(h, m)
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/niko/asistan
+          cat > app/src/main/java/com/niko/asistan/MainActivity.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import java.io.File
+          import java.net.URL
+          import java.util.zip.ZipInputStream
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  status = TextView(this).apply {
+                      text = "Niko hazır.\nBaşlat'a bas, ekranı kapat, \"Niko\" diye seslen.\n\"Niko, saat kaç?\" · \"Niko, feneri aç\" · \"Niko, yedi buçuğa alarm kur\""
+                      textSize = 14f; setPadding(48, 32, 48, 16); setTextColor(0xFFFFFFFF.toInt())
+                  }
+                  val start = Button(this).apply {
+                      text = "Niko'yu Başlat"
+                      setOnClickListener { begin() }
+                  }
+                  val stop = Button(this).apply {
+                      text = "Durdur"
+                      setOnClickListener { stopService(Intent(context, NikoService::class.java)); status.text = "Niko durdu." }
+                  }
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0x99000000.toInt())
+                      addView(status); addView(start); addView(stop)
+                  }
+                  setContentView(FrameLayout(this).apply {
+                      addView(OrbView(this@MainActivity))
+                      addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  })
+              }
+
+              private fun begin() {
+                  ActivityCompat.requestPermissions(this,
+                      arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA,
+                          Manifest.permission.POST_NOTIFICATIONS), 1)
+                  val model = File(getExternalFilesDir(null), "model")
+                  if (model.exists() && model.list()?.isNotEmpty() == true) { launch(); return }
+                  status.text = "Türkçe ses modeli indiriliyor (~45 MB), internete bağlı kal…"
+                  Thread {
+                      try {
+                          download(model)
+                          runOnUiThread { launch() }
+                      } catch (e: Exception) {
+                          runOnUiThread { status.text = "İndirme hatası: ${e.message}\nİnterneti kontrol edip tekrar bas." }
+                      }
+                  }.start()
+              }
+
+              private fun launch() {
+                  status.text = "Niko dinliyor. Ekranı kapatabilirsin."
+                  ContextCompat.startForegroundService(this, Intent(this, NikoService::class.java))
+              }
+
+              private fun download(dest: File) {
+                  val url = URL("https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip")
+                  dest.deleteRecursively(); dest.mkdirs()
+                  var count = 0
+                  ZipInputStream(url.openStream().buffered()).use { zin ->
+                      var e = zin.nextEntry
+                      while (e != null) {
+                          // üstteki klasör adını at: vosk-model-small-tr-0.3/...
+                          val rel = e.name.substringAfter('/', "")
+                          if (rel.isNotEmpty()) {
+                              val f = File(dest, rel)
+                              if (!f.canonicalPath.startsWith(dest.canonicalPath)) throw SecurityException("zip")
+                              if (e.isDirectory) f.mkdirs() else {
+                                  f.parentFile?.mkdirs()
+                                  f.outputStream().use { zin.copyTo(it) }
+                                  if (++count % 10 == 0) runOnUiThread { status.text = "İndiriliyor… $count dosya" }
+                              }
+                          }
+                          e = zin.nextEntry
+                      }
+                  }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/niko/asistan
+          cat > app/src/main/java/com/niko/asistan/NikoService.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.speech.tts.TextToSpeech
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import java.io.File
+          import java.util.Locale
+
+          class NikoService : Service(), TextToSpeech.OnInitListener {
+              @Volatile private var running = false
+              @Volatile private var speaking = false
+              private var tts: TextToSpeech? = null
+              private var wake: PowerManager.WakeLock? = null
+              private lateinit var commands: Commands
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val ch = "niko"
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(ch, "Niko", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, ch)
+                      .setContentTitle("Niko dinliyor")
+                      .setContentText("Seslenmen için hazır")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  if (Build.VERSION.SDK_INT >= 29)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, n)
+                  wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "niko:dinle").apply { acquire() }
+                  tts = TextToSpeech(this, this)
+                  commands = Commands(this)
+              }
+
+              override fun onInit(status: Int) {
+                  tts?.language = Locale("tr", "TR")
+                  tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                      override fun onStart(id: String?) { speaking = true; NikoState.speaking = true }
+                      override fun onDone(id: String?) { speaking = false; NikoState.speaking = false }
+                      override fun onError(id: String?) { speaking = false; NikoState.speaking = false }
+                  })
+                  running = true
+                  Thread { listenLoop() }.start()
+              }
+
+              private fun say(text: String) {
+                  speaking = true
+                  tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "niko")
+              }
+
+              private fun listenLoop() {
+                  // Model: /sdcard/Android/data/com.niko.asistan/files/model
+                  val dir = File(getExternalFilesDir(null), "model")
+                  if (!dir.exists()) { say("Ses modeli bulunamadı. Okumayı oku dosyasına bak."); return }
+                  val model = Model(dir.absolutePath)
+                  val rec = Recognizer(model, 16000f)
+                  val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                  val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                      AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 4)
+                  ar.startRecording()
+                  val buf = ByteArray(4096)
+                  say("Merhaba, ben Niko. Seni dinliyorum.")
+                  while (running) {
+                      val n = ar.read(buf, 0, buf.size)
+                      if (n <= 0) continue
+                      if (speaking) continue // kendi sesimi duymayayım
+                      if (rec.acceptWaveForm(buf, n)) {
+                          val text = JSONObject(rec.result).optString("text").trim()
+                          if (text.isNotEmpty()) handle(text)
+                      }
+                  }
+                  ar.stop(); ar.release(); rec.close(); model.close()
+              }
+
+              private fun handle(text: String) {
+                  val t = text.lowercase(Locale("tr"))
+                  // Uyandırma kelimesi: "niko" (Vosk bazen "nico", "niko", "nika" yazar)
+                  val m = Regex("\\b(niko|nico|nika|niku)\\b").find(t) ?: return
+                  val cmd = t.substring(m.range.last + 1).trim()
+                  say(commands.run(cmd))
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  tts?.shutdown(); wake?.release()
+                  super.onDestroy()
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/niko/asistan
+          cat > app/src/main/java/com/niko/asistan/OrbView.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.animation.ValueAnimator
+          import android.content.Context
+          import android.graphics.*
+          import android.view.View
+          import android.view.animation.LinearInterpolator
+          import kotlin.math.sin
+
+          object NikoState { @Volatile var speaking = false }
+
+          class OrbView(c: Context) : View(c) {
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
+              private var t = 0f
+              private val m = Matrix()
+
+              // Mavi ve yeşil baskın, aralarda az miktarda gökkuşağı renkleri
+              private val colors = intArrayOf(
+                  0xFF1E6BFF.toInt(), 0xFF00B7FF.toInt(), 0xFF00E0B0.toInt(), 0xFF22D96B.toInt(),
+                  0xFF7CF03D.toInt(), 0xFFFFD84A.toInt(), 0xFFFF7A59.toInt(), 0xFFB05CFF.toInt(),
+                  0xFF3D5BFF.toInt(), 0xFF00C8FF.toInt(), 0xFF00E39A.toInt(), 0xFF1E6BFF.toInt())
+
+              init {
+                  setBackgroundColor(Color.BLACK)
+                  setLayerType(LAYER_TYPE_SOFTWARE, null)
+                  ValueAnimator.ofFloat(0f, 360f).apply {
+                      duration = 6000; repeatCount = ValueAnimator.INFINITE
+                      interpolator = LinearInterpolator()
+                      addUpdateListener { t = it.animatedValue as Float; invalidate() }
+                      start()
+                  }
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val cx = width / 2f; val cy = height / 2f
+                  val base = minOf(width, height) * 0.28f
+                  val speed = if (NikoState.speaking) 6f else 1.5f
+                  val pulse = 1f + (if (NikoState.speaking) 0.10f else 0.04f) *
+                      sin(Math.toRadians((t * speed).toDouble())).toFloat()
+                  val r = base * pulse
+
+                  val sweep = SweepGradient(cx, cy, colors, null)
+                  m.setRotate(t, cx, cy); sweep.setLocalMatrix(m)
+
+                  // dış parlama
+                  glow.shader = sweep; glow.alpha = 90
+                  glow.maskFilter = BlurMaskFilter(r * 0.5f, BlurMaskFilter.Blur.NORMAL)
+                  canvas.drawCircle(cx, cy, r * 1.08f, glow)
+
+                  // ana küre
+                  paint.shader = sweep; paint.alpha = 255
+                  canvas.drawCircle(cx, cy, r, paint)
+
+                  // cam gibi iç parlaklık
+                  val hi = RadialGradient(cx - r * 0.3f, cy - r * 0.35f, r * 0.9f,
+                      intArrayOf(0x66FFFFFF, 0x00FFFFFF), null, Shader.TileMode.CLAMP)
+                  val p2 = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = hi }
+                  canvas.drawCircle(cx, cy, r, p2)
+              }
+          }
+          EOF
+      - run: cd Niko && gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Niko-APK
+          path: Niko/app/build/outputs/apk/debug/app-debug.apk

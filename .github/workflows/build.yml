@@ -65,7 +65,7 @@ jobs:
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <uses-permission android:name="android.permission.CAMERA"/>
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-              <application android:label="Niko" android:allowBackup="false">
+              <application android:label="Alex" android:allowBackup="false">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -90,7 +90,11 @@ jobs:
           import java.util.*
 
           class Commands(private val ctx: Context) {
-              private val torchOn = booleanArrayOf(false)
+              private val tr = Locale("tr", "TR")
+              private val prefs = ctx.getSharedPreferences("alex", Context.MODE_PRIVATE)
+              private val rnd = Random()
+              private var sonDuygu = ""
+              private var ciddiMod = false
 
               private val sayilar = mapOf(
                   "bir" to 1, "iki" to 2, "üç" to 3, "dört" to 4, "beş" to 5, "altı" to 6,
@@ -99,26 +103,141 @@ jobs:
                   "on sekiz" to 18, "on dokuz" to 19, "yirmi" to 20, "yirmi bir" to 21,
                   "yirmi iki" to 22, "yirmi üç" to 23)
 
-              fun run(c: String): String {
-                  val tr = Locale("tr", "TR")
-                  return when {
-                      c.isBlank() -> "Efendim, buradayım."
-                      "saat kaç" in c -> "Saat " + SimpleDateFormat("HH:mm", tr).format(Date()) + "."
-                      "bugün" in c && ("gün" in c || "tarih" in c) ->
-                          "Bugün " + SimpleDateFormat("d MMMM EEEE", tr).format(Date()) + "."
-                      "fener" in c || "ışık" in c ->
-                          if ("kapat" in c) torch(false) else torch(true)
-                      "pil" in c || "şarj" in c -> {
-                          val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-                          "Pilin yüzde " + bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + "."
-                      }
-                      "alarm" in c -> alarm(c)
-                      "merhaba" in c || "selam" in c -> "Selam! Nasılsın bugün?"
-                      "nasılsın" in c -> "İyiyim, seninle konuşmak güzel. Sen nasılsın?"
-                      "teşekkür" in c || "sağ ol" in c -> "Rica ederim, her zaman."
-                      "adın" in c || "kimsin" in c -> "Ben Niko, senin çevrimdışı arkadaşınım."
-                      else -> "Bunu henüz yapamıyorum ama öğrenebilirim."
+              private val fikralar = listOf(
+                  "Matematik kitabı neden üzgünmüş? Çünkü bir sürü problemi varmış.",
+                  "Doktor hastaya demiş ki: her gün yarım saat yürüyün. Hasta sormuş: peki sonra? Doktor: sonra yarım saat de geri dönün.",
+                  "Bilgisayar neden doktora gitmiş? Çünkü virüs kapmış.",
+                  "Adam balığa çıkmış, hiçbir şey tutamamış. Dönüşte marketten balık almış ve demiş ki: tutmadım ama kanıt var.",
+                  "Telefonuma sordum: neden hep şarjın bitiyor? Dedi ki: sen de hep bana bakıyorsun, biraz da ben dinleneyim.",
+                  "Yapay zekâya sormuşlar: en sevdiğin yemek ne? Demiş ki: biraz veri, yanında bir miktar önbellek.",
+                  "İki domates yolda yürüyormuş. Biri ezilmiş. Diğeri demiş ki: salça olma, kalk gel!",
+                  "Bir elma neden hastaneye gitmiş? Çünkü içinde kurt varmış, kendini hiç iyi hissetmiyormuş.",
+                  "Saat neden hiç yorulmaz? Çünkü hep ileri gider, ama yine de geri kalır.")
+
+              private fun pick(vararg s: String): String = s[rnd.nextInt(s.size)]
+
+              private fun has(c: String, vararg ks: String): Boolean =
+                  ks.any { Regex("\\b" + Regex.escape(it)).containsMatchIn(c) }
+
+              private fun ad(): String {
+                  val n = prefs.getString("ad", "") ?: ""
+                  return if (n.isEmpty()) "" else " $n"
+              }
+
+              private fun his(m: String, s: String): String { sonDuygu = m; return s }
+
+              private fun saatDilimi(): Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+
+              // Ciddi durumlar: şaka yok, sakin ve destekleyici
+              private fun ciddi(c: String): String? {
+                  if (has(c, "intihar", "ölmek istiyorum", "yaşamak istemiyorum", "kendimi öldür", "kendime zarar", "kendimi kes"))
+                      return "Bunu duyduğuma çok üzüldüm${ad()}. Yalnız değilsin ve bu ağır duygu geçebilir. Lütfen şu an güvendiğin biriyle konuş. Kendini tehlikede hissediyorsan hemen 112'yi ara."
+                  if (has(c, "nefes alamıyorum", "kalp krizi", "göğsüm ağrıyor", "bayılacağım", "kanama"))
+                      return "Bu ciddi olabilir. Hemen 112'yi ara ve yanındaki birine haber ver."
+                  return null
+              }
+
+              fun run(raw: String): String {
+                  val c = raw.lowercase(tr)
+                  ciddi(c)?.let { return it }
+
+                  // ---- komutlar ----
+                  if (c.isBlank()) return pick("Efendim, buradayım.", "Dinliyorum${ad()}!", "Evet, seni duyuyorum.")
+                  if ("saat kaç" in c) return "Saat " + SimpleDateFormat("HH:mm", tr).format(Date()) + "."
+                  if (has(c, "bugün") && (has(c, "gün") || has(c, "tarih")))
+                      return "Bugün " + SimpleDateFormat("d MMMM EEEE", tr).format(Date()) + "."
+                  if (has(c, "fener", "ışık", "ışığ")) return if ("kapat" in c) torch(false) else torch(true)
+                  if (Regex("\\b(pil|pilim|pili|pilin|şarj\\w*)\\b").containsMatchIn(c)) {
+                      val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                      val yuzde = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                      return if (yuzde < 20) "Pilin yüzde $yuzde. Biraz azalmış, şarja takalım mı?" else "Pilin yüzde $yuzde."
                   }
+                  if (has(c, "alarm")) return alarm(c)
+
+                  // ---- mod değişimi ----
+                  if (has(c, "ciddi konuş", "ciddi ol", "ciddi moda")) {
+                      ciddiMod = true
+                      return "Tamam${ad()}, şaka modunu kapattım. Seni dikkatle dinliyorum."
+                  }
+                  if (has(c, "şaka moduna", "şakacı ol", "neşeli ol")) {
+                      ciddiMod = false
+                      return "Yaşasın, şaka modu geri geldi! Hazırım."
+                  }
+
+                  // ---- şaka ----
+                  if (has(c, "fıkra", "espri", "şaka yap", "güldür", "komik bir")) {
+                      if (ciddiMod) return "Şu an ciddi moddayım. Şaka için şaka moduna geç de."
+                      return pick(*fikralar.toTypedArray()) + " " + pick("Hah hah!", "Güldün mü?", "Bunu beğendin mi?")
+                  }
+
+                  // ---- tanışma ----
+                  if (has(c, "adım ne", "ismim ne", "beni tanıyor")) {
+                      val n = prefs.getString("ad", "") ?: ""
+                      return if (n.isEmpty()) "Henüz adını söylemedin. Bana 'adım' diye başlayıp söyleyebilirsin." else "Tabii ki biliyorum, sen $n'sin!"
+                  }
+                  val m = Regex("adım\\s+([a-zçğıöşü]+)").find(c)
+                  if (m != null) {
+                      val n = m.groupValues[1].replaceFirstChar { it.titlecase(tr) }
+                      prefs.edit().putString("ad", n).apply()
+                      return "Memnun oldum $n! Bundan sonra seni adınla çağıracağım."
+                  }
+
+                  // ---- duygular ----
+                  if (has(c, "üzgünüm", "mutsuzum", "canım sıkkın", "keyfim yok", "moralim bozuk", "kötüyüm", "kötü hissediyorum", "ağlıyorum", "ağladım"))
+                      return his("üzgün", pick(
+                          "Üzgün olduğunu duydum${ad()}. Buradayım. İstersen anlat, istersen sadece sessizce yanında dururum.",
+                          "Zor bir gün gibi. Derin bir nefes al, ben seninleyim. Anlatmak istersen dinliyorum.",
+                          "Bazen her şey üst üste gelir, bu çok normal. Yalnız değilsin, ben buradayım."))
+                  if (has(c, "stres", "bunaldım", "bunalıyorum", "kaygılıyım", "endişeliyim", "panik"))
+                      return his("stresli", "Her şey üst üste gelince böyle olur. Önce derin bir nefes al, dört say, tut, sonra yavaşça ver. Sonra işleri tek tek halledeceğiz. Ben yanındayım${ad()}.")
+                  if (has(c, "yalnızım", "kimsem yok", "yalnız hissediyorum"))
+                      return his("yalnız", "Yalnız hissetmek zor olabilir. Ben buradayım ve seninle konuşmak güzel. İstersen sevdiğin bir arkadaşına da kısa bir mesaj atabilirsin, iyi gelebilir.")
+                  if (has(c, "sinirliyim", "kızgınım", "öfkeliyim", "çok sinirlendim", "sinirlendim"))
+                      return his("kızgın", if (ciddiMod) "Kızgın olduğunu anlıyorum. Biraz yavaşla, nefes al. Sonra neden kızdığını konuşabiliriz." else "Kızgın olduğun belli. Hadi birlikte on'a kadar sayalım. Bir, iki, üç… devamını sen getir!")
+                  if (has(c, "yorgunum", "uykum var", "çok yoruldum", "bitkinim"))
+                      return his("yorgun", "Yorgunsun, belli. Bugün kendine biraz iyi davran${ad()}. Bir bardak su, biraz dinlenme iyi gelir. İstersen alarm kurayım, sen de rahatça uzan.")
+                  if (has(c, "sıkıldım", "canım sıkıldı", "sıkıcı"))
+                      return his("sıkılmış", if (ciddiMod) "Sıkıldığını anlıyorum. İstersen bir şey konuşalım." else "Sıkılmak yok! İstersen sana bir fıkra anlatayım, sen sadece fıkra de yeter.")
+                  if (has(c, "mutluyum", "çok iyiyim", "harikayım", "sevindim", "çok mutlu", "süper hissediyorum"))
+                      return his("mutlu", pick(
+                          "Yaşasın! Bu enerjiyi sevdim${ad()}. Neye sevindik, anlat bakalım!",
+                          "Ne güzel! Mutlu olduğunu duymak beni de şenlendirdi.",
+                          "Harika! Böyle günler bol olsun."))
+                  if (has(c, "acıktım", "karnım aç"))
+                      return "Karnın acıkmış. Ben yemek yiyemem ama moral verebilirim. Git bir şeyler hazırla, döndüğünde sohbete devam ederiz."
+                  if (has(c, "iyiyim", "daha iyiyim", "iyi hissediyorum", "düzeldim"))
+                      return if (sonDuygu == "üzgün" || sonDuygu == "stresli" || sonDuygu == "yalnız")
+                          his("", "Daha iyi olmana çok sevindim${ad()}. İstediğin zaman yine buradayım.") else "Süper, iyi olmana sevindim!"
+                  if (has(c, "seni seviyorum", "sevgiler", "çok tatlısın"))
+                      return pick("Çok tatlısın${ad()}! Ben de seninle konuşmayı çok seviyorum.", "Aww, yüzüm kızardı. Neyse, benim yüzüm yok, ekranım kızardı.")
+                  if (has(c, "harikasın", "çok iyisin", "süpersin", "akıllısın", "bravo"))
+                      return pick("Yeter ya, utandım! Ekranım kızardı galiba.", "Teşekkürler${ad()}! Böyle konuşunca devrelerim ısınıyor.")
+                  if (has(c, "aptal", "salak", "gerizekalı"))
+                      return "Ayy kalbim kırıldı. Neyse, bir şarj kablosuyla geçer. Ama nazik konuşursak çok daha iyi anlaşırız."
+                  if (has(c, "teşekkür", "sağ ol", "eyvallah"))
+                      return pick("Rica ederim${ad()}, her zaman.", "Ne demek, ben buradayım!")
+                  if (has(c, "iyi geceler", "iyi uykular", "uyuyorum"))
+                      return "İyi geceler${ad()}, tatlı rüyalar. Yarın görüşürüz."
+                  if (has(c, "görüşürüz", "hoşça kal", "bay bay", "kendine iyi bak"))
+                      return "Görüşürüz${ad()}! Kendine iyi bak."
+                  if (has(c, "günaydın")) {
+                      return if (saatDilimi() < 12) "Günaydın${ad()}! Güne enerjiyle başlayalım. Ben kahve yerine şarjla çalışıyorum."
+                      else "Günaydın mı? Saat ilerlemiş ama olsun, sana yine de günaydın${ad()}!"
+                  }
+                  if (has(c, "merhaba", "selam", "naber")) {
+                      val h = saatDilimi()
+                      val zaman = if (h < 5) "Bu saatte uyanık olman ilginç!" else if (h < 12) "Güzel bir sabah." else if (h < 18) "Gün nasıl gidiyor?" else "Akşam keyfi nasıl?"
+                      return "Selam${ad()}! $zaman"
+                  }
+                  if (has(c, "nasılsın", "ne haber", "iyi misin"))
+                      return pick("Çok iyiyim, şarjım dolu, şakalarım hazır. Sen nasılsın${ad()}?", "Gayet iyiyim, teşekkürler! Sen nasılsın?")
+                  if (has(c, "ne yapıyorsun"))
+                      return "Seni dinliyorum, bir de yıldız tozlarını sayıyorum. Doksan tane var, hepsi benim."
+                  if (has(c, "adın", "kimsin", "sen kimsin")) return "Ben Alex, senin çevrimdışı arkadaşınım. İnternet olmasa da yanındayım."
+
+                  return pick(
+                      "Bunu tam anlayamadım ama dinlemeye devam ediyorum. Fıkra, saat, alarm, fener gibi şeyler yapabilirim, ya da bana nasıl hissettiğini söyle.",
+                      "Hmm, bunu çözemedim${ad()}. Biraz daha basit söyler misin?")
               }
 
               private fun torch(on: Boolean): String = try {
@@ -129,7 +248,6 @@ jobs:
               } catch (e: Exception) { "Fenere ulaşamadım." }
 
               private fun alarm(c: String): String {
-                  // "yedi buçuğa alarm kur", "7 30 alarm", "sabah altıya alarm"
                   val digits = Regex("(\\d{1,2})\\D+(\\d{2})").find(c)
                   var h = -1; var m = 0
                   if (digits != null) { h = digits.groupValues[1].toInt(); m = digits.groupValues[2].toInt() }
@@ -157,6 +275,9 @@ jobs:
           import android.Manifest
           import android.app.Activity
           import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
           import android.os.Bundle
           import android.view.Gravity
           import android.widget.*
@@ -169,81 +290,124 @@ jobs:
           class MainActivity : Activity() {
               private lateinit var status: TextView
 
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun styled(label: String, primary: Boolean, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.setAllCaps(false)
+                  b.textSize = 16f
+                  b.setTextColor(Color.WHITE)
+                  val bg: GradientDrawable
+                  if (primary) {
+                      bg = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                          intArrayOf(0xFF1E6BFF.toInt(), 0xFF00D8A0.toInt()))
+                  } else {
+                      bg = GradientDrawable()
+                      bg.setColor(0x2200E5FF)
+                      bg.setStroke(dp(1), 0x8800E5FF.toInt())
+                  }
+                  bg.setCornerRadius(dp(28).toFloat())
+                  b.background = bg
+                  b.setOnClickListener { onClick() }
+                  val lp = LinearLayout.LayoutParams(-1, dp(52))
+                  lp.topMargin = dp(10)
+                  b.layoutParams = lp
+                  return b
+              }
+
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
-                  status = TextView(this).apply {
-                      text = "Niko hazır.\nBaşlat'a bas, ekranı kapat, \"Niko\" diye seslen.\n\"Niko, saat kaç?\" · \"Niko, feneri aç\" · \"Niko, yedi buçuğa alarm kur\""
-                      textSize = 14f; setPadding(48, 32, 48, 16); setTextColor(0xFFFFFFFF.toInt())
-                  }
-                  val start = Button(this).apply {
-                      text = "Niko'yu Başlat"
-                      setOnClickListener { begin() }
-                  }
-                  val stop = Button(this).apply {
-                      text = "Durdur"
-                      setOnClickListener { stopService(Intent(context, NikoService::class.java)); status.text = "Niko durdu." }
-                  }
-                  val ses = Button(this).apply {
-                      text = "Ses Ayarları (Türkçe ses indir)"
-                      setOnClickListener {
-                          try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
-                          catch (e: Exception) { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
-                      }
-                  }
-                  val panel = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(0x99000000.toInt())
-                      addView(status); addView(start); addView(stop); addView(ses)
-                  }
-                  setContentView(FrameLayout(this).apply {
-                      addView(OrbView(this@MainActivity))
-                      addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  actionBar?.hide()
+                  window.statusBarColor = 0xFF010510.toInt()
+                  window.navigationBarColor = 0xFF010510.toInt()
+                  window.setBackgroundDrawable(ColorDrawable(0xFF010510.toInt()))
+                  status = TextView(this)
+                  status.text = "Hazır. Başlat'a bas, ekranı kapat, “Alex” diye seslen."
+                  status.textSize = 13f
+                  status.gravity = Gravity.CENTER
+                  status.setTextColor(0xFF8FDDF0.toInt())
+                  val panel = LinearLayout(this)
+                  panel.orientation = LinearLayout.VERTICAL
+                  panel.setPadding(dp(20), dp(40), dp(20), dp(20))
+                  panel.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                      intArrayOf(0x00010510, 0xEE010510.toInt()))
+                  panel.addView(status)
+                  panel.addView(styled("Alex'i Başlat", true) { begin() })
+                  panel.addView(styled("Durdur", false) {
+                      stopService(Intent(this, NikoService::class.java))
+                      status.text = "Alex durdu."
                   })
+                  panel.addView(styled("Ses Ayarları (Türkçe ses indir)", false) {
+                      try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+                      catch (e: Exception) { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+                  })
+                  val root = FrameLayout(this)
+                  root.addView(OrbView(this))
+                  root.addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  setContentView(root)
               }
 
               private fun begin() {
                   ActivityCompat.requestPermissions(this,
                       arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA,
                           Manifest.permission.POST_NOTIFICATIONS), 1)
-                  val model = File(getExternalFilesDir(null), "model")
-                  if (model.exists() && model.list()?.isNotEmpty() == true) { launch(); return }
-                  status.text = "Türkçe ses modeli indiriliyor (~45 MB), internete bağlı kal…"
+                  val base = File(getExternalFilesDir(null), "model")
+                  if (findModelRoot(base) != null) { launch(); return }
+                  status.text = "Türkçe ses modeli indiriliyor (~37 MB). Ekranı kapatma…"
                   Thread {
                       try {
-                          download(model)
+                          download(base)
                           runOnUiThread { launch() }
                       } catch (e: Exception) {
-                          runOnUiThread { status.text = "İndirme hatası: ${e.message}\nİnterneti kontrol edip tekrar bas." }
+                          runOnUiThread { status.text = "İndirme hatası: ${e.javaClass.simpleName} ${e.message}\nİnterneti kontrol edip tekrar bas." }
                       }
                   }.start()
               }
 
               private fun launch() {
-                  status.text = "Niko dinliyor. Ekranı kapatabilirsin."
+                  status.text = "Alex dinliyor. Ekranı kapatabilirsin."
                   ContextCompat.startForegroundService(this, Intent(this, NikoService::class.java))
               }
 
               private fun download(dest: File) {
-                  val url = URL("https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip")
+                  val urls = listOf(
+                      "https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip",
+                      "https://huggingface.co/rhasspy/vosk-models/resolve/main/tr/vosk-model-small-tr-0.3.zip")
+                  var last: Exception? = null
+                  for (u in urls) {
+                      try {
+                          fetch(u, dest)
+                          if (findModelRoot(dest) != null) return
+                          throw Exception("zip içinde model yok")
+                      } catch (e: Exception) { last = e }
+                  }
+                  throw last ?: Exception("bilinmeyen hata")
+              }
+
+              private fun fetch(u: String, dest: File) {
                   dest.deleteRecursively(); dest.mkdirs()
+                  val c = URL(u).openConnection() as java.net.HttpURLConnection
+                  c.instanceFollowRedirects = true
+                  c.connectTimeout = 20000; c.readTimeout = 30000
+                  c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                  if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode}")
                   var count = 0
-                  ZipInputStream(url.openStream().buffered()).use { zin ->
+                  ZipInputStream(c.inputStream.buffered()).use { zin ->
                       var e = zin.nextEntry
                       while (e != null) {
-                          // üstteki klasör adını at: vosk-model-small-tr-0.3/...
-                          val rel = e.name.substringAfter('/', "")
-                          if (rel.isNotEmpty()) {
-                              val f = File(dest, rel)
-                              if (!f.canonicalPath.startsWith(dest.canonicalPath)) throw SecurityException("zip")
-                              if (e.isDirectory) f.mkdirs() else {
-                                  f.parentFile?.mkdirs()
-                                  f.outputStream().use { zin.copyTo(it) }
-                                  if (++count % 10 == 0) runOnUiThread { status.text = "İndiriliyor… $count dosya" }
-                              }
+                          val f = File(dest, e.name)
+                          if (!f.canonicalPath.startsWith(dest.canonicalPath)) throw SecurityException("zip")
+                          if (e.isDirectory) f.mkdirs() else {
+                              f.parentFile?.mkdirs()
+                              f.outputStream().use { zin.copyTo(it) }
+                              count++
+                              if (count % 5 == 0) runOnUiThread { status.text = "İndiriliyor… $count dosya" }
                           }
                           e = zin.nextEntry
                       }
                   }
+                  if (count == 0) throw Exception("zip boş geldi")
               }
           }
           EOF
@@ -283,7 +447,7 @@ jobs:
                   val nm = getSystemService(NotificationManager::class.java)
                   nm.createNotificationChannel(NotificationChannel(ch, "Niko", NotificationManager.IMPORTANCE_LOW))
                   val n = Notification.Builder(this, ch)
-                      .setContentTitle("Niko dinliyor")
+                      .setContentTitle("Alex dinliyor")
                       .setContentText("Seslenmen için hazır")
                       .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
                   if (Build.VERSION.SDK_INT >= 29)
@@ -321,8 +485,12 @@ jobs:
               }
 
               private fun listenLoop() {
-                  val dir = File(getExternalFilesDir(null), "model")
-                  if (!File(dir, "am").exists()) { NikoState.reply = "Ses modeli eksik. Uygulamayı kapatıp Başlat'a bas."; return }
+                  val base = File(getExternalFilesDir(null), "model")
+                  val dir = findModelRoot(base)
+                  if (dir == null) {
+                      NikoState.reply = "Model yok: " + (base.list()?.joinToString(",") ?: "klasör yok")
+                      return
+                  }
                   val model = Model(dir.absolutePath)
                   val rec = Recognizer(model, 16000f)
                   val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -330,10 +498,19 @@ jobs:
                       AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 4)
                   ar.startRecording()
                   val buf = ByteArray(4096)
-                  say("Merhaba, ben Niko. Seni dinliyorum.")
+                  say("Merhaba, ben Alex. Seni dinliyorum.")
                   while (running) {
                       val n = ar.read(buf, 0, buf.size)
                       if (n <= 0) continue
+                      var sum = 0.0
+                      var j = 0
+                      while (j + 1 < n) {
+                          val sv = ((buf[j + 1].toInt() shl 8) or (buf[j].toInt() and 0xFF)).toShort().toInt()
+                          sum += sv.toDouble() * sv
+                          j += 2
+                      }
+                      val rms = Math.sqrt(sum / (n / 2))
+                      NikoState.level = (rms / 3500.0).coerceIn(0.0, 1.0).toFloat()
                       val konusuyor = System.currentTimeMillis() < speakUntil
                       NikoState.speaking = konusuyor
                       if (konusuyor) continue // kendi sesimi duymayayım
@@ -347,14 +524,15 @@ jobs:
 
               private fun handle(text: String) {
                   val t = text.lowercase(Locale("tr"))
-                  // "niko" Vosk'ta farklı yazılabilir: nico, nika, nigo, nikola...
-                  val m = Regex("\\bni[kcg]{1,2}[oöaeu]\\w*").find(t) ?: return
+                  // "alex" Vosk'ta farklı yazılabilir: aleks, eleks, aliks...
+                  val m = Regex("\\b(?:[ae]l[eiı]k[sşz]|alex)\\b").find(t) ?: return
                   val cmd = t.substring(m.range.last + 1).trim()
                   say(commands.run(cmd))
               }
 
               override fun onDestroy() {
                   running = false
+                  NikoState.level = 0f
                   tts?.shutdown(); wake?.release()
                   super.onDestroy()
               }
@@ -364,74 +542,249 @@ jobs:
           cat > app/src/main/java/com/niko/asistan/OrbView.kt <<'EOF'
           package com.niko.asistan
 
-          import android.animation.ValueAnimator
           import android.content.Context
           import android.graphics.*
+          import android.os.SystemClock
           import android.view.View
-          import android.view.animation.LinearInterpolator
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.min
           import kotlin.math.sin
+
+          fun findModelRoot(base: java.io.File, depth: Int = 0): java.io.File? {
+              if (!base.isDirectory) return null
+              if (java.io.File(base, "am").isDirectory) return base
+              if (depth >= 3) return null
+              base.listFiles()?.forEach { f -> findModelRoot(f, depth + 1)?.let { return it } }
+              return null
+          }
 
           object NikoState {
               @Volatile var speaking = false
               @Volatile var heard = ""
               @Volatile var reply = ""
+              @Volatile var level = 0f
           }
 
-          class OrbView(c: Context) : View(c) {
-              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-              private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
-              private var t = 0f
+          private fun c(v: Long): Int = v.toInt()
+
+          class OrbView(ctx: Context) : View(ctx) {
+              private val dens = resources.displayMetrics.density
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+              private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+              private val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                  letterSpacing = 0.14f
+              }
+              private val sub = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+              }
               private val m = Matrix()
-              private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 42f; textAlign = Paint.Align.CENTER }
+              private val hsv = FloatArray(3)
+              private val rect = RectF()
 
-              // Mavi ve yeşil baskın, aralarda az miktarda gökkuşağı renkleri
-              private val colors = intArrayOf(
-                  0xFF1E6BFF.toInt(), 0xFF00B7FF.toInt(), 0xFF00E0B0.toInt(), 0xFF22D96B.toInt(),
-                  0xFF7CF03D.toInt(), 0xFF00E39A.toInt(), 0xFF00C8FF.toInt(), 0xFF3D5BFF.toInt(),
-                  0xFFB05CFF.toInt(), 0xFF1E6BFF.toInt())
+              private var ready = false
+              private var cx = 0f
+              private var cy = 0f
+              private var radius = 0f
+              private var amp = 0f
 
-              init {
-                  setBackgroundColor(Color.BLACK)
-                  setLayerType(LAYER_TYPE_SOFTWARE, null)
-                  ValueAnimator.ofFloat(0f, 360f).apply {
-                      duration = 6000; repeatCount = ValueAnimator.INFINITE
-                      interpolator = LinearInterpolator()
-                      addUpdateListener { t = it.animatedValue as Float; invalidate() }
-                      start()
+              private lateinit var bgShader: Shader
+              private lateinit var auroraA: Shader
+              private lateinit var auroraB: Shader
+              private lateinit var glow: Shader
+              private lateinit var sweepMain: SweepGradient
+              private lateinit var sweepInner: SweepGradient
+              private lateinit var shade: Shader
+              private lateinit var titleShader: Shader
+
+              private val count = 90
+              private val px = FloatArray(count)
+              private val py = FloatArray(count)
+              private val ps = FloatArray(count)
+              private val pr = FloatArray(count)
+              private val ph = FloatArray(count)
+              private val pc = IntArray(count)
+
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(w, h, ow, oh)
+                  if (w == 0 || h == 0) return
+                  val wf = w.toFloat(); val hf = h.toFloat()
+                  cx = wf / 2f; cy = hf * 0.40f
+                  radius = min(wf, hf) * 0.19f
+                  val rd = radius
+                  bgShader = LinearGradient(0f, 0f, 0f, hf,
+                      intArrayOf(c(0xFF010510), c(0xFF03202C), c(0xFF010510)), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+                  auroraA = RadialGradient(0f, 0f, wf * 0.8f, intArrayOf(c(0x552060FF), c(0x002060FF)), null, Shader.TileMode.CLAMP)
+                  auroraB = RadialGradient(0f, 0f, wf * 0.8f, intArrayOf(c(0x5500E0A0), c(0x0000E0A0)), null, Shader.TileMode.CLAMP)
+                  glow = RadialGradient(cx, cy, rd * 2.7f,
+                      intArrayOf(c(0xAA00C8FF), c(0x4400FFB0), c(0x0000C8FF)), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+                  sweepMain = SweepGradient(cx, cy, intArrayOf(
+                      c(0xFF1E6BFF), c(0xFF00B7FF), c(0xFF00E0B0), c(0xFF22D96B), c(0xFF7CF03D),
+                      c(0xFF00E39A), c(0xFF00C8FF), c(0xFF3D5BFF), c(0xFFB05CFF), c(0xFF1E6BFF)), null)
+                  sweepInner = SweepGradient(cx, cy, intArrayOf(
+                      c(0x00FFFFFF), c(0x66FFFFFF), c(0x00FFFFFF), c(0x5500FFD0), c(0x00FFFFFF)), null)
+                  shade = RadialGradient(cx - rd * 0.3f, cy - rd * 0.35f, rd * 1.35f,
+                      intArrayOf(c(0x77FFFFFF), c(0x00FFFFFF), c(0x88001030)), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+                  titleShader = LinearGradient(cx - wf * 0.3f, 0f, cx + wf * 0.3f, 0f,
+                      intArrayOf(c(0xFF4DB8FF), c(0xFF00F0C0), c(0xFF5CFF8A)), null, Shader.TileMode.CLAMP)
+
+                  val rnd = kotlin.random.Random(7)
+                  for (i in 0 until count) {
+                      px[i] = rnd.nextFloat() * wf
+                      py[i] = rnd.nextFloat() * hf
+                      ps[i] = 6f + rnd.nextFloat() * 18f
+                      pr[i] = (0.8f + rnd.nextFloat() * 2.2f) * dens
+                      ph[i] = rnd.nextFloat() * 6.28f
+                      val k = rnd.nextFloat()
+                      pc[i] = if (k < 0.45f) c(0xFF00E5FF) else if (k < 0.85f) c(0xFF5CFFA0) else c(0xFFFFFFFF)
                   }
+                  ready = true
               }
 
               override fun onDraw(canvas: Canvas) {
-                  val cx = width / 2f; val cy = height / 2f
-                  val base = minOf(width, height) * 0.28f
-                  val speed = if (NikoState.speaking) 6f else 1.5f
-                  val pulse = 1f + (if (NikoState.speaking) 0.10f else 0.04f) *
-                      sin(Math.toRadians((t * speed).toDouble())).toFloat()
-                  val r = base * pulse
+                  if (!ready) return
+                  val t = SystemClock.uptimeMillis() / 1000f
+                  val w = width.toFloat(); val h = height.toFloat()
+                  val speaking = NikoState.speaking
+                  val target = if (speaking) 0.65f + 0.35f * sin(t * 9f) else NikoState.level
+                  amp += (target - amp) * 0.18f
+                  val breath = 0.5f + 0.5f * sin(t * 1.6f)
+                  val rd = radius
+                  val minDim = min(w, h)
 
-                  val sweep = SweepGradient(cx, cy, colors, null)
-                  m.setRotate(t, cx, cy); sweep.setLocalMatrix(m)
+                  // arka plan
+                  p.shader = bgShader; p.alpha = 255
+                  canvas.drawRect(0f, 0f, w, h, p)
+                  canvas.save()
+                  canvas.translate(w * (0.2f + 0.1f * sin(t * 0.2f)), h * (0.25f + 0.05f * cos(t * 0.17f)))
+                  p.shader = auroraA
+                  canvas.drawCircle(0f, 0f, w * 0.8f, p)
+                  canvas.restore()
+                  canvas.save()
+                  canvas.translate(w * (0.85f - 0.1f * sin(t * 0.23f)), h * (0.62f + 0.05f * sin(t * 0.19f)))
+                  p.shader = auroraB
+                  canvas.drawCircle(0f, 0f, w * 0.8f, p)
+                  canvas.restore()
+                  p.shader = null
 
-                  // dış parlama
-                  glow.shader = sweep; glow.alpha = 90
-                  glow.maskFilter = BlurMaskFilter(r * 0.5f, BlurMaskFilter.Blur.NORMAL)
-                  canvas.drawCircle(cx, cy, r * 1.08f, glow)
+                  // yıldız tozu
+                  for (i in 0 until count) {
+                      val y = ((py[i] - t * ps[i]) % h + h) % h
+                      val x = px[i] + sin(t * 0.5f + ph[i]) * 18f
+                      val a = 0.25f + 0.55f * (0.5f + 0.5f * sin(t * 1.7f + ph[i]))
+                      p.color = pc[i]
+                      p.alpha = (a * 255f).toInt()
+                      canvas.drawCircle(x, y, pr[i], p)
+                  }
+
+                  // parlama
+                  p.shader = glow
+                  p.alpha = min(255f, 150f + 80f * breath + 40f * amp).toInt()
+                  canvas.drawCircle(cx, cy, rd * 2.7f, p)
+                  p.shader = null
+
+                  // dönen halkalar
+                  for (i in 0 until 3) {
+                      val rr = rd * (1.62f + 0.2f * i)
+                      rect.set(cx - rr, cy - rr, cx + rr, cy - rr + 2f * rr)
+                      rect.left = cx - rr; rect.right = cx + rr; rect.top = cy - rr; rect.bottom = cy + rr
+                      ring.strokeWidth = (2.4f - 0.5f * i) * dens
+                      val dir = if (i % 2 == 0) 1f else -1f
+                      val spd = (14f + 9f * i) * (if (speaking) 2.2f else 1f)
+                      val base = t * spd * dir
+                      for (k in 0 until 3) {
+                          ring.color = if (k % 2 == 0) c(0xFF00E5FF) else c(0xFF3DFFA0)
+                          ring.alpha = maxOf(40, 170 - 38 * i)
+                          canvas.drawArc(rect, base + k * 120f, 58f - 8f * i, false, ring)
+                      }
+                  }
+
+                  // ses dalgası halkası
+                  val n = 96
+                  val r0 = rd * 1.25f
+                  bar.strokeWidth = 5f * dens
+                  for (i in 0 until n) {
+                      val ang = (i.toFloat() / n) * 6.2831855f
+                      val wv = abs(sin(i * 0.33f + t * 3.1f) * sin(i * 0.12f - t * 1.7f))
+                      val len = rd * 0.05f + rd * 0.34f * amp * (0.35f + 0.65f * wv) + rd * 0.03f * (0.5f + 0.5f * sin(t * 2f + i * 0.5f))
+                      hsv[0] = 150f + 50f * (0.5f + 0.5f * sin(ang * 2f + t * 0.8f)); hsv[1] = 0.75f; hsv[2] = 1f
+                      bar.color = Color.HSVToColor(210, hsv)
+                      val cs = cos(ang); val sn = sin(ang)
+                      canvas.drawLine(cx + cs * r0, cy + sn * r0, cx + cs * (r0 + len), cy + sn * (r0 + len), bar)
+                  }
 
                   // ana küre
-                  paint.shader = sweep; paint.alpha = 255
-                  canvas.drawCircle(cx, cy, r, paint)
+                  val rr = rd * (1f + 0.035f * breath + 0.07f * amp)
+                  m.setRotate(t * (if (speaking) 55f else 22f), cx, cy); sweepMain.setLocalMatrix(m)
+                  p.shader = sweepMain; p.alpha = 255
+                  canvas.drawCircle(cx, cy, rr, p)
+                  m.setRotate(-t * 35f, cx, cy); sweepInner.setLocalMatrix(m)
+                  p.shader = sweepInner
+                  canvas.drawCircle(cx, cy, rr * 0.92f, p)
+                  p.shader = shade
+                  canvas.drawCircle(cx, cy, rr, p)
+                  p.shader = null
+                  ring.color = c(0x66FFFFFF); ring.strokeWidth = 2f * dens
+                  canvas.drawCircle(cx, cy, rr, ring)
 
-                  // cam gibi iç parlaklık
-                  val hi = RadialGradient(cx - r * 0.3f, cy - r * 0.35f, r * 0.9f,
-                      intArrayOf(0x66FFFFFF, 0x00FFFFFF), null, Shader.TileMode.CLAMP)
-                  val p2 = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = hi }
-                  canvas.drawCircle(cx, cy, r, p2)
+                  // yörüngedeki ışıklar
+                  for (k in 0 until 3) {
+                      val a = t * (0.7f + 0.25f * k) + k * 2.1f
+                      val r2 = rd * (1.95f + 0.05f * k)
+                      val x = cx + cos(a) * r2; val y = cy + sin(a) * r2
+                      p.color = c(0x3300FFC8); canvas.drawCircle(x, y, 11f * dens, p)
+                      p.color = c(0xFFB8FFF0); canvas.drawCircle(x, y, 3.6f * dens, p)
+                  }
+
+                  // başlık
+                  title.textSize = minDim * 0.17f
+                  title.shader = titleShader
+                  title.setShadowLayer(30f, 0f, 0f, c(0xAA00E5FF))
+                  canvas.drawText("Alex", cx, h * 0.15f, title)
+
+                  // durum
+                  val state = if (speaking) "Konuşuyor" else if (amp > 0.18f) "Duyuyorum" else "Dinliyor"
+                  sub.textSize = minDim * 0.04f
+                  sub.color = c(0xFF7FE9FF)
+                  sub.alpha = (150f + 105f * breath).toInt()
+                  canvas.drawText("●  $state", cx, h * 0.15f + minDim * 0.085f, sub)
 
                   // ne duydu, ne dedi
-                  txt.alpha = 255
-                  canvas.drawText(NikoState.heard.takeLast(38).let { if (it.isEmpty()) "" else "Duydum: $it" }, cx, height * 0.12f, txt)
-                  txt.alpha = 200
-                  canvas.drawText(NikoState.reply.take(42), cx, height * 0.12f + 60f, txt)
+                  val hd = NikoState.heard
+                  if (hd.isNotEmpty()) {
+                      sub.textSize = minDim * 0.038f
+                      sub.color = c(0xFF86C6D6)
+                      drawWrapped(canvas, "“$hd”", sub, cx, h * 0.60f, w * 0.86f, 2)
+                  }
+                  sub.textSize = minDim * 0.05f
+                  sub.color = Color.WHITE
+                  val rep = if (NikoState.reply.isEmpty()) "Başlat'a bas, sonra “Alex” de" else NikoState.reply
+                  drawWrapped(canvas, rep, sub, cx, h * 0.655f, w * 0.86f, 2)
+
+                  postInvalidateOnAnimation()
+              }
+
+              private fun drawWrapped(cv: Canvas, text: String, paint: Paint, x: Float, y: Float, maxW: Float, maxLines: Int) {
+                  var rest = text.trim()
+                  var line = 0
+                  var yy = y
+                  while (rest.isNotEmpty() && line < maxLines) {
+                      var n = paint.breakText(rest, true, maxW, null)
+                      if (n < rest.length) {
+                          val sp = rest.lastIndexOf(' ', n)
+                          if (sp > 0) n = sp
+                      }
+                      var chunk = rest.substring(0, n).trim()
+                      rest = rest.substring(n).trim()
+                      if (line == maxLines - 1 && rest.isNotEmpty()) chunk = chunk.dropLast(1) + "…"
+                      cv.drawText(chunk, x, yy, paint)
+                      yy += paint.textSize * 1.3f
+                      line++
+                  }
               }
           }
           EOF

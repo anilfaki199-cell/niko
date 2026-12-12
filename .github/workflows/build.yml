@@ -120,7 +120,7 @@ jobs:
                   ks.any { Regex("\\b" + Regex.escape(it)).containsMatchIn(c) }
 
               private fun ad(): String {
-                  val n = prefs.getString("ad", "") ?: ""
+                  val n = prefs.getString("ad", "Anıl") ?: "Anıl"
                   return if (n.isEmpty()) "" else " $n"
               }
 
@@ -172,8 +172,8 @@ jobs:
 
                   // ---- tanışma ----
                   if (has(c, "adım ne", "ismim ne", "beni tanıyor")) {
-                      val n = prefs.getString("ad", "") ?: ""
-                      return if (n.isEmpty()) "Henüz adını söylemedin. Bana 'adım' diye başlayıp söyleyebilirsin." else "Tabii ki biliyorum, sen $n'sin!"
+                      val n = prefs.getString("ad", "Anıl") ?: "Anıl"
+                      return "Tabii ki biliyorum, sen $n'sin!"
                   }
                   val m = Regex("adım\\s+([a-zçğıöşü]+)").find(c)
                   if (m != null) {
@@ -498,7 +498,7 @@ jobs:
                       AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 4)
                   ar.startRecording()
                   val buf = ByteArray(4096)
-                  say("Merhaba, ben Alex. Seni dinliyorum.")
+                  say("Merhaba Anıl, ben Alex. Seni dinliyorum.")
                   while (running) {
                       val n = ar.read(buf, 0, buf.size)
                       if (n <= 0) continue

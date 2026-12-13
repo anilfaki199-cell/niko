@@ -354,15 +354,36 @@ jobs:
                           Manifest.permission.POST_NOTIFICATIONS), 1)
                   val base = File(getExternalFilesDir(null), "model")
                   if (findModelRoot(base) != null) { launch(); return }
-                  status.text = "Türkçe ses modeli indiriliyor (~37 MB). Ekranı kapatma…"
+                  status.text = "Ses modeli hazırlanıyor, ekranı kapatma…"
                   Thread {
                       try {
-                          download(base)
+                          // 1) APK'nın içindeki modeli kopyala (internet gerekmez)
+                          base.deleteRecursively(); base.mkdirs()
+                          copyAsset("model", base)
+                          if (findModelRoot(base) == null) throw Exception("APK içinde model yok")
                           runOnUiThread { launch() }
                       } catch (e: Exception) {
-                          runOnUiThread { status.text = "İndirme hatası: ${e.javaClass.simpleName} ${e.message}\nİnterneti kontrol edip tekrar bas." }
+                          // 2) olmazsa internetten indir
+                          try {
+                              runOnUiThread { status.text = "Ses modeli indiriliyor (~37 MB)…" }
+                              download(base)
+                              runOnUiThread { launch() }
+                          } catch (e2: Exception) {
+                              runOnUiThread { status.text = "Model hatası: ${e.message} / ${e2.javaClass.simpleName} ${e2.message}" }
+                          }
                       }
                   }.start()
+              }
+
+              private fun copyAsset(path: String, dest: File) {
+                  val list = assets.list(path) ?: emptyArray()
+                  if (list.isEmpty()) {
+                      dest.parentFile?.mkdirs()
+                      assets.open(path).use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                  } else {
+                      dest.mkdirs()
+                      for (n in list) copyAsset("$path/$n", File(dest, n))
+                  }
               }
 
               private fun launch() {
@@ -788,6 +809,15 @@ jobs:
               }
           }
           EOF
+      - name: Ses modelini indir ve uygulamaya koy
+        run: |
+          mkdir -p Niko/app/src/main/assets/model /tmp/m
+          curl -fL --retry 3 -o /tmp/model.zip https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip || curl -fL --retry 3 -o /tmp/model.zip https://huggingface.co/rhasspy/vosk-models/resolve/main/tr/vosk-model-small-tr-0.3.zip
+          unzip -q /tmp/model.zip -d /tmp/m
+          D=$(dirname "$(find /tmp/m -type d -name am | head -1)")
+          cp -r "$D"/. Niko/app/src/main/assets/model/
+          ls Niko/app/src/main/assets/model
+          test -d Niko/app/src/main/assets/model/am
       - run: cd Niko && gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:

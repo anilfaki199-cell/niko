@@ -574,7 +574,8 @@ jobs:
 
           fun findModelRoot(base: java.io.File, depth: Int = 0): java.io.File? {
               if (!base.isDirectory) return null
-              if (java.io.File(base, "am").isDirectory) return base
+              if (java.io.File(base, "am").isDirectory || java.io.File(base, "final.mdl").exists() ||
+                  java.io.File(base, "conf").isDirectory || java.io.File(base, "graph").isDirectory) return base
               if (depth >= 3) return null
               base.listFiles()?.forEach { f -> findModelRoot(f, depth + 1)?.let { return it } }
               return null
@@ -814,10 +815,18 @@ jobs:
           mkdir -p Niko/app/src/main/assets/model /tmp/m
           curl -fL --retry 3 -o /tmp/model.zip https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip || curl -fL --retry 3 -o /tmp/model.zip https://huggingface.co/rhasspy/vosk-models/resolve/main/tr/vosk-model-small-tr-0.3.zip
           unzip -q /tmp/model.zip -d /tmp/m
-          D=$(dirname "$(find /tmp/m -type d -name am | head -1)")
+          find /tmp/m | head -40
+          F=$(find /tmp/m -name final.mdl | head -1)
+          if [ -n "$F" ]; then
+            D=$(dirname "$F")
+            if [ "$(basename "$D")" = "am" ]; then D=$(dirname "$D"); fi
+          else
+            D=$(find /tmp/m -mindepth 1 -maxdepth 1 -type d | head -1)
+          fi
+          echo "MODEL ROOT: $D"
           cp -r "$D"/. Niko/app/src/main/assets/model/
           ls Niko/app/src/main/assets/model
-          test -d Niko/app/src/main/assets/model/am
+          test -n "$(ls Niko/app/src/main/assets/model)"
       - run: cd Niko && gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:

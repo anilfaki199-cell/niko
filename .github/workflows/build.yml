@@ -233,6 +233,10 @@ jobs:
                       return pick("Çok iyiyim, şarjım dolu, şakalarım hazır. Sen nasılsın${ad()}?", "Gayet iyiyim, teşekkürler! Sen nasılsın?")
                   if (has(c, "ne yapıyorsun"))
                       return "Seni dinliyorum, bir de yıldız tozlarını sayıyorum. Doksan tane var, hepsi benim."
+                  if (has(c, "ödev"))
+                      return "Kardeşinin ödevini yapamam, çevrimdışıyım ve ders kitabım yok. Ama ona moral verebilirim: ödev bitince çikolata hakkı doğar!"
+                  if (has(c, "kamer", "fotoğraf çek", "selfie"))
+                      return "Android, arka planda kamerayı açmama izin vermiyor. Telefonu açıp kamerayı sen açabilirsin. Ama fener, alarm, saat, fıkra gibi şeylerde yanındayım."
                   if (has(c, "adın", "kimsin", "sen kimsin")) return "Ben Alex, senin çevrimdışı arkadaşınım. İnternet olmasa da yanındayım."
 
                   return pick(
@@ -543,12 +547,21 @@ jobs:
                   ar.stop(); ar.release(); rec.close(); model.close()
               }
 
+              @Volatile private var awakeUntil = 0L
+
               private fun handle(text: String) {
                   val t = text.lowercase(Locale("tr"))
                   // "alex" Vosk'ta farklı yazılabilir: aleks, eleks, aliks...
-                  val m = Regex("\\b(?:[ae]l[eiı]k[sşz]|alex)\\b").find(t) ?: return
-                  val cmd = t.substring(m.range.last + 1).trim()
-                  say(commands.run(cmd))
+                  val m = Regex("\\b(?:[ae]l[eiı]k[sşz]|alex)\\b").find(t)
+                  val cmd: String
+                  if (m != null) {
+                      cmd = t.substring(m.range.last + 1).trim()
+                  } else if (System.currentTimeMillis() < awakeUntil) {
+                      cmd = t   // seslendikten sonra ismi tekrar etmene gerek yok
+                  } else return
+                  val reply = commands.run(cmd)
+                  say(reply)
+                  awakeUntil = speakUntil + 7000   // cevaptan sonra 7 sn daha dinler
               }
 
               override fun onDestroy() {

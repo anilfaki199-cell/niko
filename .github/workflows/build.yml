@@ -823,8 +823,8 @@ jobs:
               }
           }
           EOF
-            - name: Yapay zeka, online mod, film ve oyun ekle
-        run: |
+            - name: Yapay zeka, online mod, film ve oyun ekle 
+            run: |
           cd Niko
           sed -i 's|implementation("androidx.core:core-ktx:1.13.1")|implementation("androidx.core:core-ktx:1.13.1")\n    implementation("com.google.mediapipe:tasks-genai:0.10.24")|' app/build.gradle.kts
           grep tasks-genai app/build.gradle.kts

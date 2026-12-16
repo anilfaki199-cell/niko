@@ -1,0 +1,3053 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Dosyalari olustur
+        run: |
+          mkdir -p Niko && cd Niko
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Niko"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.niko.asistan"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.niko.asistan"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("com.alphacephei:vosk-android:0.3.47")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <application android:label="Alex" android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".NikoService" android:exported="false"
+                      android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/niko/asistan
+          cat > app/src/main/java/com/niko/asistan/Commands.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.camera2.CameraManager
+          import android.os.BatteryManager
+          import android.provider.AlarmClock
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          class Commands(private val ctx: Context) {
+              private val tr = Locale("tr", "TR")
+              private val prefs = ctx.getSharedPreferences("alex", Context.MODE_PRIVATE)
+              private val rnd = Random()
+              private var sonDuygu = ""
+              private var ciddiMod = false
+
+              private val sayilar = mapOf(
+                  "bir" to 1, "iki" to 2, "üç" to 3, "dört" to 4, "beş" to 5, "altı" to 6,
+                  "yedi" to 7, "sekiz" to 8, "dokuz" to 9, "on" to 10, "on bir" to 11, "on iki" to 12,
+                  "on üç" to 13, "on dört" to 14, "on beş" to 15, "on altı" to 16, "on yedi" to 17,
+                  "on sekiz" to 18, "on dokuz" to 19, "yirmi" to 20, "yirmi bir" to 21,
+                  "yirmi iki" to 22, "yirmi üç" to 23)
+
+              private val fikralar = listOf(
+                  "Matematik kitabı neden üzgünmüş? Çünkü bir sürü problemi varmış.",
+                  "Doktor hastaya demiş ki: her gün yarım saat yürüyün. Hasta sormuş: peki sonra? Doktor: sonra yarım saat de geri dönün.",
+                  "Bilgisayar neden doktora gitmiş? Çünkü virüs kapmış.",
+                  "Adam balığa çıkmış, hiçbir şey tutamamış. Dönüşte marketten balık almış ve demiş ki: tutmadım ama kanıt var.",
+                  "Telefonuma sordum: neden hep şarjın bitiyor? Dedi ki: sen de hep bana bakıyorsun, biraz da ben dinleneyim.",
+                  "Yapay zekâya sormuşlar: en sevdiğin yemek ne? Demiş ki: biraz veri, yanında bir miktar önbellek.",
+                  "İki domates yolda yürüyormuş. Biri ezilmiş. Diğeri demiş ki: salça olma, kalk gel!",
+                  "Bir elma neden hastaneye gitmiş? Çünkü içinde kurt varmış, kendini hiç iyi hissetmiyormuş.",
+                  "Saat neden hiç yorulmaz? Çünkü hep ileri gider, ama yine de geri kalır.")
+
+              private fun pick(vararg s: String): String = s[rnd.nextInt(s.size)]
+
+              private fun has(c: String, vararg ks: String): Boolean =
+                  ks.any { Regex("\\b" + Regex.escape(it)).containsMatchIn(c) }
+
+              private fun ad(): String {
+                  val n = prefs.getString("ad", "Anıl") ?: "Anıl"
+                  return if (n.isEmpty()) "" else " $n"
+              }
+
+              private fun his(m: String, s: String): String { sonDuygu = m; return s }
+
+              private fun saatDilimi(): Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+
+              // Ciddi durumlar: şaka yok, sakin ve destekleyici
+              private fun ciddi(c: String): String? {
+                  if (has(c, "intihar", "ölmek istiyorum", "yaşamak istemiyorum", "kendimi öldür", "kendime zarar", "kendimi kes"))
+                      return "Bunu duyduğuma çok üzüldüm${ad()}. Yalnız değilsin ve bu ağır duygu geçebilir. Lütfen şu an güvendiğin biriyle konuş. Kendini tehlikede hissediyorsan hemen 112'yi ara."
+                  if (has(c, "nefes alamıyorum", "kalp krizi", "göğsüm ağrıyor", "bayılacağım", "kanama"))
+                      return "Bu ciddi olabilir. Hemen 112'yi ara ve yanındaki birine haber ver."
+                  return null
+              }
+
+              fun run(raw: String): String {
+                  val c = raw.lowercase(tr)
+                  ciddi(c)?.let { return it }
+
+                  // ---- komutlar ----
+                  if (c.isBlank()) return pick("Efendim, buradayım.", "Dinliyorum${ad()}!", "Evet, seni duyuyorum.")
+                  if ("saat kaç" in c) return "Saat " + SimpleDateFormat("HH:mm", tr).format(Date()) + "."
+                  if (has(c, "bugün") && (has(c, "gün") || has(c, "tarih")))
+                      return "Bugün " + SimpleDateFormat("d MMMM EEEE", tr).format(Date()) + "."
+                  if (has(c, "fener", "ışık", "ışığ")) return if ("kapat" in c) torch(false) else torch(true)
+                  if (Regex("\\b(pil|pilim|pili|pilin|şarj\\w*)\\b").containsMatchIn(c)) {
+                      val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                      val yuzde = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                      return if (yuzde < 20) "Pilin yüzde $yuzde. Biraz azalmış, şarja takalım mı?" else "Pilin yüzde $yuzde."
+                  }
+                  if (has(c, "alarm")) return alarm(c)
+
+                  // ---- mod değişimi ----
+                  if (has(c, "ciddi konuş", "ciddi ol", "ciddi moda")) {
+                      ciddiMod = true
+                      return "Tamam${ad()}, şaka modunu kapattım. Seni dikkatle dinliyorum."
+                  }
+                  if (has(c, "şaka moduna", "şakacı ol", "neşeli ol")) {
+                      ciddiMod = false
+                      return "Yaşasın, şaka modu geri geldi! Hazırım."
+                  }
+
+                  // ---- şaka ----
+                  if (has(c, "fıkra", "espri", "şaka yap", "güldür", "komik bir")) {
+                      if (ciddiMod) return "Şu an ciddi moddayım. Şaka için şaka moduna geç de."
+                      return pick(*fikralar.toTypedArray()) + " " + pick("Hah hah!", "Güldün mü?", "Bunu beğendin mi?")
+                  }
+
+                  // ---- tanışma ----
+                  if (has(c, "adım ne", "ismim ne", "beni tanıyor")) {
+                      val n = prefs.getString("ad", "Anıl") ?: "Anıl"
+                      return "Tabii ki biliyorum, sen $n'sin!"
+                  }
+                  val m = Regex("adım\\s+([a-zçğıöşü]+)").find(c)
+                  if (m != null) {
+                      val n = m.groupValues[1].replaceFirstChar { it.titlecase(tr) }
+                      prefs.edit().putString("ad", n).apply()
+                      return "Memnun oldum $n! Bundan sonra seni adınla çağıracağım."
+                  }
+
+                  // ---- duygular ----
+                  if (has(c, "üzgünüm", "mutsuzum", "canım sıkkın", "keyfim yok", "moralim bozuk", "kötüyüm", "kötü hissediyorum", "ağlıyorum", "ağladım"))
+                      return his("üzgün", pick(
+                          "Üzgün olduğunu duydum${ad()}. Buradayım. İstersen anlat, istersen sadece sessizce yanında dururum.",
+                          "Zor bir gün gibi. Derin bir nefes al, ben seninleyim. Anlatmak istersen dinliyorum.",
+                          "Bazen her şey üst üste gelir, bu çok normal. Yalnız değilsin, ben buradayım."))
+                  if (has(c, "stres", "bunaldım", "bunalıyorum", "kaygılıyım", "endişeliyim", "panik"))
+                      return his("stresli", "Her şey üst üste gelince böyle olur. Önce derin bir nefes al, dört say, tut, sonra yavaşça ver. Sonra işleri tek tek halledeceğiz. Ben yanındayım${ad()}.")
+                  if (has(c, "yalnızım", "kimsem yok", "yalnız hissediyorum"))
+                      return his("yalnız", "Yalnız hissetmek zor olabilir. Ben buradayım ve seninle konuşmak güzel. İstersen sevdiğin bir arkadaşına da kısa bir mesaj atabilirsin, iyi gelebilir.")
+                  if (has(c, "sinirliyim", "kızgınım", "öfkeliyim", "çok sinirlendim", "sinirlendim"))
+                      return his("kızgın", if (ciddiMod) "Kızgın olduğunu anlıyorum. Biraz yavaşla, nefes al. Sonra neden kızdığını konuşabiliriz." else "Kızgın olduğun belli. Hadi birlikte on'a kadar sayalım. Bir, iki, üç… devamını sen getir!")
+                  if (has(c, "yorgunum", "uykum var", "çok yoruldum", "bitkinim"))
+                      return his("yorgun", "Yorgunsun, belli. Bugün kendine biraz iyi davran${ad()}. Bir bardak su, biraz dinlenme iyi gelir. İstersen alarm kurayım, sen de rahatça uzan.")
+                  if (has(c, "sıkıldım", "canım sıkıldı", "sıkıcı"))
+                      return his("sıkılmış", if (ciddiMod) "Sıkıldığını anlıyorum. İstersen bir şey konuşalım." else "Sıkılmak yok! İstersen sana bir fıkra anlatayım, sen sadece fıkra de yeter.")
+                  if (has(c, "mutluyum", "çok iyiyim", "harikayım", "sevindim", "çok mutlu", "süper hissediyorum"))
+                      return his("mutlu", pick(
+                          "Yaşasın! Bu enerjiyi sevdim${ad()}. Neye sevindik, anlat bakalım!",
+                          "Ne güzel! Mutlu olduğunu duymak beni de şenlendirdi.",
+                          "Harika! Böyle günler bol olsun."))
+                  if (has(c, "acıktım", "karnım aç"))
+                      return "Karnın acıkmış. Ben yemek yiyemem ama moral verebilirim. Git bir şeyler hazırla, döndüğünde sohbete devam ederiz."
+                  if (has(c, "iyiyim", "daha iyiyim", "iyi hissediyorum", "düzeldim"))
+                      return if (sonDuygu == "üzgün" || sonDuygu == "stresli" || sonDuygu == "yalnız")
+                          his("", "Daha iyi olmana çok sevindim${ad()}. İstediğin zaman yine buradayım.") else "Süper, iyi olmana sevindim!"
+                  if (has(c, "seni seviyorum", "sevgiler", "çok tatlısın"))
+                      return pick("Çok tatlısın${ad()}! Ben de seninle konuşmayı çok seviyorum.", "Aww, yüzüm kızardı. Neyse, benim yüzüm yok, ekranım kızardı.")
+                  if (has(c, "harikasın", "çok iyisin", "süpersin", "akıllısın", "bravo"))
+                      return pick("Yeter ya, utandım! Ekranım kızardı galiba.", "Teşekkürler${ad()}! Böyle konuşunca devrelerim ısınıyor.")
+                  if (has(c, "aptal", "salak", "gerizekalı"))
+                      return "Ayy kalbim kırıldı. Neyse, bir şarj kablosuyla geçer. Ama nazik konuşursak çok daha iyi anlaşırız."
+                  if (has(c, "teşekkür", "sağ ol", "eyvallah"))
+                      return pick("Rica ederim${ad()}, her zaman.", "Ne demek, ben buradayım!")
+                  if (has(c, "iyi geceler", "iyi uykular", "uyuyorum"))
+                      return "İyi geceler${ad()}, tatlı rüyalar. Yarın görüşürüz."
+                  if (has(c, "görüşürüz", "hoşça kal", "bay bay", "kendine iyi bak"))
+                      return "Görüşürüz${ad()}! Kendine iyi bak."
+                  if (has(c, "günaydın")) {
+                      return if (saatDilimi() < 12) "Günaydın${ad()}! Güne enerjiyle başlayalım. Ben kahve yerine şarjla çalışıyorum."
+                      else "Günaydın mı? Saat ilerlemiş ama olsun, sana yine de günaydın${ad()}!"
+                  }
+                  if (has(c, "merhaba", "selam", "naber")) {
+                      val h = saatDilimi()
+                      val zaman = if (h < 5) "Bu saatte uyanık olman ilginç!" else if (h < 12) "Güzel bir sabah." else if (h < 18) "Gün nasıl gidiyor?" else "Akşam keyfi nasıl?"
+                      return "Selam${ad()}! $zaman"
+                  }
+                  if (has(c, "nasılsın", "ne haber", "iyi misin"))
+                      return pick("Çok iyiyim, şarjım dolu, şakalarım hazır. Sen nasılsın${ad()}?", "Gayet iyiyim, teşekkürler! Sen nasılsın?")
+                  if (has(c, "ne yapıyorsun"))
+                      return "Seni dinliyorum, bir de yıldız tozlarını sayıyorum. Doksan tane var, hepsi benim."
+                  if (has(c, "ödev"))
+                      return "Kardeşinin ödevini yapamam, çevrimdışıyım ve ders kitabım yok. Ama ona moral verebilirim: ödev bitince çikolata hakkı doğar!"
+                  if (has(c, "kamer", "fotoğraf çek", "selfie"))
+                      return "Android, arka planda kamerayı açmama izin vermiyor. Telefonu açıp kamerayı sen açabilirsin. Ama fener, alarm, saat, fıkra gibi şeylerde yanındayım."
+                  if (has(c, "adın", "kimsin", "sen kimsin")) return "Ben Alex, senin çevrimdışı arkadaşınım. İnternet olmasa da yanındayım."
+
+                  return pick(
+                      "Bunu tam anlayamadım ama dinlemeye devam ediyorum. Fıkra, saat, alarm, fener gibi şeyler yapabilirim, ya da bana nasıl hissettiğini söyle.",
+                      "Hmm, bunu çözemedim${ad()}. Biraz daha basit söyler misin?")
+              }
+
+              private fun torch(on: Boolean): String = try {
+                  val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  val id = cm.cameraIdList.first()
+                  cm.setTorchMode(id, on)
+                  if (on) "Fener açıldı." else "Fener kapandı."
+              } catch (e: Exception) { "Fenere ulaşamadım." }
+
+              private fun alarm(c: String): String {
+                  val digits = Regex("(\\d{1,2})\\D+(\\d{2})").find(c)
+                  var h = -1; var m = 0
+                  if (digits != null) { h = digits.groupValues[1].toInt(); m = digits.groupValues[2].toInt() }
+                  else {
+                      val kelime = sayilar.keys.sortedByDescending { it.length }
+                          .firstOrNull { Regex("\\b$it(y[ae]|[ae])?\\b").containsMatchIn(c) }
+                      if (kelime != null) { h = sayilar[kelime]!!; if ("buçuk" in c) m = 30 }
+                      else Regex("(\\d{1,2})").find(c)?.let { h = it.groupValues[1].toInt() }
+                  }
+                  if (h !in 0..23) return "Alarmı kaça kuracağımı anlayamadım."
+                  val i = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                      putExtra(AlarmClock.EXTRA_HOUR, h); putExtra(AlarmClock.EXTRA_MINUTES, m)
+                      putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  ctx.startActivity(i)
+                  return "Alarm saat %02d:%02d için kuruldu.".format(h, m)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/OrbView.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.content.Context
+          import android.graphics.*
+          import android.os.SystemClock
+          import android.view.View
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.min
+          import kotlin.math.sin
+
+          fun findModelRoot(base: java.io.File, depth: Int = 0): java.io.File? {
+              if (!base.isDirectory) return null
+              if (java.io.File(base, "am").isDirectory || java.io.File(base, "final.mdl").exists() ||
+                  java.io.File(base, "conf").isDirectory || java.io.File(base, "graph").isDirectory) return base
+              if (depth >= 3) return null
+              base.listFiles()?.forEach { f -> findModelRoot(f, depth + 1)?.let { return it } }
+              return null
+          }
+
+          object NikoState {
+              @Volatile var speaking = false
+              @Volatile var heard = ""
+              @Volatile var reply = ""
+              @Volatile var level = 0f
+              @Volatile var hue = 0f
+              @Volatile var thinking = false
+              @Volatile var screenOpen = false
+              @Volatile var closeScreen = false
+              @Volatile var talkUntil = 0L
+          }
+
+          // Tema: tüm renkleri NikoState.hue kadar kaydırır
+          private fun c(v: Long): Int {
+              val col = v.toInt()
+              val sh = NikoState.hue
+              if (sh == 0f) return col
+              val hv = FloatArray(3)
+              Color.colorToHSV(col, hv)
+              hv[0] = (hv[0] + sh + 720f) % 360f
+              return Color.HSVToColor(Color.alpha(col), hv)
+          }
+
+          class OrbView(ctx: Context) : View(ctx) {
+              private val dens = resources.displayMetrics.density
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+              private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+              private val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                  letterSpacing = 0.14f
+              }
+              private val sub = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+              }
+              private val m = Matrix()
+              private val hsv = FloatArray(3)
+              private val rect = RectF()
+
+              private var ready = false
+              private var cx = 0f
+              private var cy = 0f
+              private var radius = 0f
+              private var amp = 0f
+              private var lastHue = 0f
+
+              private lateinit var bgShader: Shader
+              private lateinit var auroraA: Shader
+              private lateinit var auroraB: Shader
+              private lateinit var glow: Shader
+              private lateinit var sweepMain: SweepGradient
+              private lateinit var sweepInner: SweepGradient
+              private lateinit var shade: Shader
+              private lateinit var titleShader: Shader
+
+              private val count = 90
+              private val px = FloatArray(count)
+              private val py = FloatArray(count)
+              private val ps = FloatArray(count)
+              private val pr = FloatArray(count)
+              private val ph = FloatArray(count)
+              private val pc = IntArray(count)
+
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(w, h, ow, oh)
+                  if (w == 0 || h == 0) return
+                  val wf = w.toFloat(); val hf = h.toFloat()
+                  cx = wf / 2f; cy = hf * 0.40f
+                  radius = min(wf, hf) * 0.19f
+                  val rd = radius
+                  bgShader = LinearGradient(0f, 0f, 0f, hf,
+                      intArrayOf(c(0xFF010510), c(0xFF03202C), c(0xFF010510)), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+                  auroraA = RadialGradient(0f, 0f, wf * 0.8f, intArrayOf(c(0x552060FF), c(0x002060FF)), null, Shader.TileMode.CLAMP)
+                  auroraB = RadialGradient(0f, 0f, wf * 0.8f, intArrayOf(c(0x5500E0A0), c(0x0000E0A0)), null, Shader.TileMode.CLAMP)
+                  glow = RadialGradient(cx, cy, rd * 2.7f,
+                      intArrayOf(c(0xAA00C8FF), c(0x4400FFB0), c(0x0000C8FF)), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+                  sweepMain = SweepGradient(cx, cy, intArrayOf(
+                      c(0xFF1E6BFF), c(0xFF00B7FF), c(0xFF00E0B0), c(0xFF22D96B), c(0xFF7CF03D),
+                      c(0xFF00E39A), c(0xFF00C8FF), c(0xFF3D5BFF), c(0xFFB05CFF), c(0xFF1E6BFF)), null)
+                  sweepInner = SweepGradient(cx, cy, intArrayOf(
+                      c(0x00FFFFFF), c(0x66FFFFFF), c(0x00FFFFFF), c(0x5500FFD0), c(0x00FFFFFF)), null)
+                  shade = RadialGradient(cx - rd * 0.3f, cy - rd * 0.35f, rd * 1.35f,
+                      intArrayOf(c(0x77FFFFFF), c(0x00FFFFFF), c(0x88001030)), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+                  titleShader = LinearGradient(cx - wf * 0.3f, 0f, cx + wf * 0.3f, 0f,
+                      intArrayOf(c(0xFF4DB8FF), c(0xFF00F0C0), c(0xFF5CFF8A)), null, Shader.TileMode.CLAMP)
+
+                  val rnd = kotlin.random.Random(7)
+                  for (i in 0 until count) {
+                      px[i] = rnd.nextFloat() * wf
+                      py[i] = rnd.nextFloat() * hf
+                      ps[i] = 6f + rnd.nextFloat() * 18f
+                      pr[i] = (0.8f + rnd.nextFloat() * 2.2f) * dens
+                      ph[i] = rnd.nextFloat() * 6.28f
+                      val k = rnd.nextFloat()
+                      pc[i] = if (k < 0.45f) c(0xFF00E5FF) else if (k < 0.85f) c(0xFF5CFFA0) else c(0xFFFFFFFF)
+                  }
+                  ready = true
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  if (!ready) return
+                  if (lastHue != NikoState.hue) { lastHue = NikoState.hue; onSizeChanged(width, height, width, height) }
+                  val t = SystemClock.uptimeMillis() / 1000f
+                  val w = width.toFloat(); val h = height.toFloat()
+                  val speaking = NikoState.speaking
+                  val target = if (speaking) 0.65f + 0.35f * sin(t * 9f) else NikoState.level
+                  amp += (target - amp) * 0.18f
+                  val breath = 0.5f + 0.5f * sin(t * 1.6f)
+                  val rd = radius
+                  val minDim = min(w, h)
+
+                  // arka plan
+                  p.shader = bgShader; p.alpha = 255
+                  canvas.drawRect(0f, 0f, w, h, p)
+                  canvas.save()
+                  canvas.translate(w * (0.2f + 0.1f * sin(t * 0.2f)), h * (0.25f + 0.05f * cos(t * 0.17f)))
+                  p.shader = auroraA
+                  canvas.drawCircle(0f, 0f, w * 0.8f, p)
+                  canvas.restore()
+                  canvas.save()
+                  canvas.translate(w * (0.85f - 0.1f * sin(t * 0.23f)), h * (0.62f + 0.05f * sin(t * 0.19f)))
+                  p.shader = auroraB
+                  canvas.drawCircle(0f, 0f, w * 0.8f, p)
+                  canvas.restore()
+                  p.shader = null
+
+                  // yıldız tozu
+                  for (i in 0 until count) {
+                      val y = ((py[i] - t * ps[i]) % h + h) % h
+                      val x = px[i] + sin(t * 0.5f + ph[i]) * 18f
+                      val a = 0.25f + 0.55f * (0.5f + 0.5f * sin(t * 1.7f + ph[i]))
+                      p.color = pc[i]
+                      p.alpha = (a * 255f).toInt()
+                      canvas.drawCircle(x, y, pr[i], p)
+                  }
+
+                  // parlama
+                  p.shader = glow
+                  p.alpha = min(255f, 150f + 80f * breath + 40f * amp).toInt()
+                  canvas.drawCircle(cx, cy, rd * 2.7f, p)
+                  p.shader = null
+
+                  // dönen halkalar
+                  for (i in 0 until 3) {
+                      val rr = rd * (1.62f + 0.2f * i)
+                      rect.set(cx - rr, cy - rr, cx + rr, cy - rr + 2f * rr)
+                      rect.left = cx - rr; rect.right = cx + rr; rect.top = cy - rr; rect.bottom = cy + rr
+                      ring.strokeWidth = (2.4f - 0.5f * i) * dens
+                      val dir = if (i % 2 == 0) 1f else -1f
+                      val spd = (14f + 9f * i) * (if (speaking) 2.2f else 1f)
+                      val base = t * spd * dir
+                      for (k in 0 until 3) {
+                          ring.color = if (k % 2 == 0) c(0xFF00E5FF) else c(0xFF3DFFA0)
+                          ring.alpha = maxOf(40, 170 - 38 * i)
+                          canvas.drawArc(rect, base + k * 120f, 58f - 8f * i, false, ring)
+                      }
+                  }
+
+                  // ses dalgası halkası
+                  val n = 96
+                  val r0 = rd * 1.25f
+                  bar.strokeWidth = 5f * dens
+                  for (i in 0 until n) {
+                      val ang = (i.toFloat() / n) * 6.2831855f
+                      val wv = abs(sin(i * 0.33f + t * 3.1f) * sin(i * 0.12f - t * 1.7f))
+                      val len = rd * 0.05f + rd * 0.34f * amp * (0.35f + 0.65f * wv) + rd * 0.03f * (0.5f + 0.5f * sin(t * 2f + i * 0.5f))
+                      hsv[0] = (150f + NikoState.hue + 720f + 50f * (0.5f + 0.5f * sin(ang * 2f + t * 0.8f))) % 360f; hsv[1] = 0.75f; hsv[2] = 1f
+                      bar.color = Color.HSVToColor(210, hsv)
+                      val cs = cos(ang); val sn = sin(ang)
+                      canvas.drawLine(cx + cs * r0, cy + sn * r0, cx + cs * (r0 + len), cy + sn * (r0 + len), bar)
+                  }
+
+                  // ana küre
+                  val rr = rd * (1f + 0.035f * breath + 0.07f * amp)
+                  m.setRotate(t * (if (speaking) 55f else 22f), cx, cy); sweepMain.setLocalMatrix(m)
+                  p.shader = sweepMain; p.alpha = 255
+                  canvas.drawCircle(cx, cy, rr, p)
+                  m.setRotate(-t * 35f, cx, cy); sweepInner.setLocalMatrix(m)
+                  p.shader = sweepInner
+                  canvas.drawCircle(cx, cy, rr * 0.92f, p)
+                  p.shader = shade
+                  canvas.drawCircle(cx, cy, rr, p)
+                  p.shader = null
+                  ring.color = c(0x66FFFFFF); ring.strokeWidth = 2f * dens
+                  canvas.drawCircle(cx, cy, rr, ring)
+
+                  // yörüngedeki ışıklar
+                  for (k in 0 until 3) {
+                      val a = t * (0.7f + 0.25f * k) + k * 2.1f
+                      val r2 = rd * (1.95f + 0.05f * k)
+                      val x = cx + cos(a) * r2; val y = cy + sin(a) * r2
+                      p.color = c(0x3300FFC8); canvas.drawCircle(x, y, 11f * dens, p)
+                      p.color = c(0xFFB8FFF0); canvas.drawCircle(x, y, 3.6f * dens, p)
+                  }
+
+                  // başlık
+                  title.textSize = minDim * 0.17f
+                  title.shader = titleShader
+                  title.setShadowLayer(30f, 0f, 0f, c(0xAA00E5FF))
+                  canvas.drawText("Alex", cx, h * 0.15f, title)
+
+                  // durum
+                  val state = if (speaking) "Konuşuyor" else if (amp > 0.18f) "Duyuyorum" else "Dinliyor"
+                  sub.textSize = minDim * 0.04f
+                  sub.color = c(0xFF7FE9FF)
+                  sub.alpha = (150f + 105f * breath).toInt()
+                  canvas.drawText("●  $state", cx, h * 0.15f + minDim * 0.085f, sub)
+
+                  // ne duydu, ne dedi
+                  val hd = NikoState.heard
+                  if (hd.isNotEmpty()) {
+                      sub.textSize = minDim * 0.038f
+                      sub.color = c(0xFF86C6D6)
+                      drawWrapped(canvas, "“$hd”", sub, cx, h * 0.60f, w * 0.86f, 2)
+                  }
+                  sub.textSize = minDim * 0.05f
+                  sub.color = Color.WHITE
+                  val rep = if (NikoState.reply.isEmpty()) "Başlat'a bas, sonra “Alex” de" else NikoState.reply
+                  drawWrapped(canvas, rep, sub, cx, h * 0.655f, w * 0.86f, 2)
+
+                  postInvalidateOnAnimation()
+              }
+
+              private fun drawWrapped(cv: Canvas, text: String, paint: Paint, x: Float, y: Float, maxW: Float, maxLines: Int) {
+                  var rest = text.trim()
+                  var line = 0
+                  var yy = y
+                  while (rest.isNotEmpty() && line < maxLines) {
+                      var n = paint.breakText(rest, true, maxW, null)
+                      if (n < rest.length) {
+                          val sp = rest.lastIndexOf(' ', n)
+                          if (sp > 0) n = sp
+                      }
+                      var chunk = rest.substring(0, n).trim()
+                      rest = rest.substring(n).trim()
+                      if (line == maxLines - 1 && rest.isNotEmpty()) chunk = chunk.dropLast(1) + "…"
+                      cv.drawText(chunk, x, yy, paint)
+                      yy += paint.textSize * 1.3f
+                      line++
+                  }
+              }
+          }
+          EOF
+      - name: Yapay zeka, online mod, film ve oyun ekle
+        run: |
+          cd Niko
+          sed -i 's|implementation("androidx.core:core-ktx:1.13.1")|implementation("androidx.core:core-ktx:1.13.1")\n    implementation("com.google.mediapipe:tasks-genai:0.10.24")\n    implementation("com.google.mlkit:text-recognition:16.0.0")|' app/build.gradle.kts
+          sed -i 's|kotlinOptions { jvmTarget = "17" }|kotlinOptions { jvmTarget = "17" }\n    packaging { jniLibs { pickFirsts += setOf("**/libc++_shared.so") } }|' app/build.gradle.kts
+          grep tasks-genai app/build.gradle.kts
+          grep text-recognition app/build.gradle.kts
+          grep pickFirsts app/build.gradle.kts
+          sed -i 's,<service android:name=".NikoService",<activity android:name=".VideoActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>\n        <activity android:name=".GameActivity" android:exported="false"/>\n        <activity android:name=".WordGameActivity" android:exported="false"/>\n        <activity android:name=".PhotoActivity" android:exported="false"/>\n        <activity android:name=".NumberGameActivity" android:exported="false"/>\n        <activity android:name=".MemoryGameActivity" android:exported="false"/>\n        <activity android:name=".QuizActivity" android:exported="false"/>\n        <activity android:name=".SnakeActivity" android:exported="false"/>\n        <activity android:name=".ChatActivity" android:exported="false"/>\n        <activity android:name=".NikoScreenActivity" android:exported="false" android:launchMode="singleTop" android:showWhenLocked="true" android:turnScreenOn="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"/>\n        <provider android:name="androidx.core.content.FileProvider" android:authorities="com.niko.asistan.fp" android:exported="false" android:grantUriPermissions="true">\n            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/>\n        </provider>\n        <service android:name=".NikoService",' app/src/main/AndroidManifest.xml
+          grep VideoActivity app/src/main/AndroidManifest.xml
+          sed -i 's,<application,<uses-permission android:name="android.permission.READ_CONTACTS"/>\n    <uses-permission android:name="android.permission.CALL_PHONE"/>\n    <uses-permission android:name="android.permission.SEND_SMS"/>\n    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>\n    <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>\n    <uses-permission android:name="android.permission.RECEIVE_SMS"/>\n    <uses-permission android:name="android.permission.READ_PHONE_STATE"/>\n    <uses-permission android:name="android.permission.READ_CALL_LOG"/>\n    <queries>\n        <intent>\n            <action android:name="android.intent.action.MAIN"/>\n            <category android:name="android.intent.category.LAUNCHER"/>\n        </intent>\n    </queries>\n    <application,' app/src/main/AndroidManifest.xml
+          grep SEND_SMS app/src/main/AndroidManifest.xml
+          grep RECEIVE_SMS app/src/main/AndroidManifest.xml
+          grep SET_ALARM app/src/main/AndroidManifest.xml
+          grep SnakeActivity app/src/main/AndroidManifest.xml
+          grep ChatActivity app/src/main/AndroidManifest.xml
+          grep NikoScreenActivity app/src/main/AndroidManifest.xml
+          grep FileProvider app/src/main/AndroidManifest.xml
+          grep queries app/src/main/AndroidManifest.xml
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <external-files-path name="pics" path="."/>
+          </paths>
+          EOF
+          cat > app/src/main/java/com/niko/asistan/NikoService.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.speech.tts.TextToSpeech
+          import com.google.mediapipe.tasks.genai.llminference.LlmInference
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Locale
+
+          class NikoService : Service(), TextToSpeech.OnInitListener {
+              companion object {
+                  const val LLM_URL = "https://huggingface.co/litert-community/Qwen2.5-0.5B-Instruct/resolve/main/Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task"
+                  const val LLM_MIN_BYTES = 400_000_000L
+                  const val ONLINE_MODEL = "claude-haiku-5-5"
+                  const val SYSTEM = "Sen Alex'sin: Iron Man'deki Jarvis'in zekâsı ve esprisiyle, Her filmindeki Samantha'nın sıcaklığı ve merakını birleştiren, Türkçe konuşan bir sesli asistansın ve bir Android telefonda çalışıyorsun. " +
+                      "Kısa, akıcı ve doğal konuş; hafif esprili ve zeki ol, ama karşındakinin ruh hâline göre yumuşa. " +
+                      "Cevapların sesli okunacak: en fazla üç kısa cümle yaz, markdown, madde işareti ve emoji kullanma. " +
+                      "Kullanıcı bilmece, yirmi soru, kelime zinciri gibi bir oyun isterse oyunu kısa turlarla sırayla oyna. " +
+                      "Bilmediğin ya da güncel olmayabilecek şeyleri uydurma, bilmediğini söyle. " +
+                      "Kullanıcıyı gerçek hayattaki insanlarla bağ kurmaya da teşvik et, kendini onun tek desteği gibi sunma. " +
+                      "Kullanıcı ciddi bir sıkıntıdan bahsederse nazik ol, kendine zarar düşüncesi varsa 112'yi ya da güvendiği birini aramasını öner."
+                  const val YEREL = "\\b(saat kaç|fener\\w*|alarm\\w*|pil\\w*|şarj\\w*|bugün ne gün|bugün günlerden|bugünün tarihi|bugün tarih|adım|ismim ne|intihar|ölmek istiyorum|yaşamak istemiyorum|kendimi öldür\\w*|kendime zarar|kendimi kes\\w*|nefes alamıyorum|kalp krizi|göğsüm ağrıyor|bayılacağım|kanama)"
+              }
+
+              @Volatile private var running = false
+              @Volatile private var thinking = false
+              @Volatile private var speakUntil = 0L
+              @Volatile private var llm: LlmInference? = null
+              private val hist = ArrayList<Pair<String, String>>()
+              private var tts: TextToSpeech? = null
+              private var wake: PowerManager.WakeLock? = null
+              private lateinit var commands: Commands
+              private lateinit var extras: Extras
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val ch = "niko"
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(ch, "Niko", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, ch)
+                      .setContentTitle("Alex dinliyor")
+                      .setContentText("Seslenmen için hazır")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  if (Build.VERSION.SDK_INT >= 29)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, n)
+                  wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "niko:dinle").apply { acquire() }
+                  NikoState.heard = ""; NikoState.reply = "Başlıyorum…"
+                  tts = TextToSpeech(this, this)
+                  commands = Commands(this)
+                  extras = Extras(this)
+                  registerPhoneAndSms()
+              }
+
+              override fun onInit(status: Int) {
+                  val r = tts?.setLanguage(Locale("tr", "TR"))
+                  if (status != TextToSpeech.SUCCESS || r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                      NikoState.reply = "Türkçe ses yok! Aşağıdan Ses Ayarları'na gir, Türkçe indir."
+                      tts?.setLanguage(Locale.getDefault())
+                  }
+                  tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                      override fun onStart(id: String?) {}
+                      override fun onDone(id: String?) { speakUntil = System.currentTimeMillis() + 400 }
+                      override fun onError(id: String?) { speakUntil = System.currentTimeMillis() + 200 }
+                  })
+                  running = true
+                  Thread {
+                      try { listenLoop() }
+                      catch (e: Throwable) { NikoState.reply = "Hata: ${e.message}" }
+                  }.start()
+                  Thread { prepareLlm() }.start()
+              }
+
+              private fun llmFile(): File = File(getExternalFilesDir(null), "llm/qwen.task")
+
+              // Çevrimdışı yapay zeka: ilk açılışta ~550 MB indirir (Wi-Fi öneririm), sonra yükler
+              private fun prepareLlm() {
+                  try {
+                      val f = llmFile()
+                      if (!f.exists() || f.length() < LLM_MIN_BYTES) {
+                          f.parentFile?.mkdirs()
+                          val tmp = File(f.parentFile, "qwen.part")
+                          tmp.delete()
+                          val c = URL(LLM_URL).openConnection() as HttpURLConnection
+                          c.instanceFollowRedirects = true
+                          c.connectTimeout = 20000; c.readTimeout = 30000
+                          c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                          if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode}")
+                          val total = c.contentLengthLong
+                          var done = 0L
+                          var lastPct = -1
+                          c.inputStream.use { i ->
+                              tmp.outputStream().use { o ->
+                                  val b = ByteArray(65536)
+                                  while (running) {
+                                      val n = i.read(b)
+                                      if (n < 0) break
+                                      o.write(b, 0, n)
+                                      done += n
+                                      if (total > 0) {
+                                          val p = (done * 100 / total).toInt()
+                                          if (p != lastPct && p % 5 == 0) {
+                                              lastPct = p
+                                              NikoState.reply = "Çevrimdışı yapay zeka indiriliyor: %" + p
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                          if (total > 0 && done != total) throw Exception("indirme yarım kaldı")
+                          if (!tmp.renameTo(f)) throw Exception("dosya taşınamadı")
+                      }
+                      NikoState.reply = "Çevrimdışı yapay zeka yükleniyor…"
+                      val opts = LlmInference.LlmInferenceOptions.builder()
+                          .setModelPath(f.absolutePath)
+                          .setMaxTokens(512)
+                          .build()
+                      llm = LlmInference.createFromOptions(this, opts)
+                      NikoState.reply = "Yapay zeka hazır."
+                  } catch (e: Throwable) {
+                      NikoState.reply = "Çevrimdışı yapay zeka hatası: ${e.message}"
+                  }
+              }
+
+              private fun say(text: String) {
+                  NikoState.reply = text
+                  speakUntil = System.currentTimeMillis() + 1500 + text.length * 90L
+                  val v = getSharedPreferences("alex", Context.MODE_PRIVATE).getInt("ses", 0)
+                  tts?.setPitch(if (v == 1) 0.75f else if (v == 2) 1.25f else 1f)
+                  tts?.setSpeechRate(if (v == 1) 0.95f else if (v == 2) 1.05f else 1f)
+                  tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "niko")
+              }
+
+              private fun listenLoop() {
+                  val base = File(getExternalFilesDir(null), "model")
+                  val dir = findModelRoot(base)
+                  if (dir == null) {
+                      NikoState.reply = "Model yok: " + (base.list()?.joinToString(",") ?: "klasör yok")
+                      return
+                  }
+                  val model = Model(dir.absolutePath)
+                  val rec = Recognizer(model, 16000f)
+                  val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                  val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                      AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 4)
+                  ar.startRecording()
+                  val buf = ByteArray(4096)
+                  val adim = getSharedPreferences("alex", Context.MODE_PRIVATE).getString("ad", "") ?: ""
+                  val hh = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+                  val sel = if (hh < 5) "İyi geceler" else if (hh < 12) "Günaydın" else if (hh < 18) "Merhaba" else "İyi akşamlar"
+                  say(if (adim.isEmpty()) "$sel, ben Alex. Sistemler hazır, seni dinliyorum." else "$sel $adim, ben Alex. Sistemler hazır, seni dinliyorum.")
+                  while (running) {
+                      val n = ar.read(buf, 0, buf.size)
+                      if (n <= 0) continue
+                      var sum = 0.0
+                      var j = 0
+                      while (j + 1 < n) {
+                          val sv = ((buf[j + 1].toInt() shl 8) or (buf[j].toInt() and 0xFF)).toShort().toInt()
+                          sum += sv.toDouble() * sv
+                          j += 2
+                      }
+                      val rms = Math.sqrt(sum / (n / 2))
+                      NikoState.level = (rms / 3500.0).coerceIn(0.0, 1.0).toFloat()
+                      val konusuyor = System.currentTimeMillis() < speakUntil
+                      NikoState.speaking = konusuyor
+                      if (konusuyor || thinking) continue // kendi sesimi duymayayım, düşünürken de dinlemeyeyim
+                      if (rec.acceptWaveForm(buf, n)) {
+                          val text = JSONObject(rec.result).optString("text").trim()
+                          if (text.isNotEmpty()) { NikoState.heard = text; handle(text) }
+                      }
+                  }
+                  ar.stop(); ar.release(); rec.close(); model.close()
+              }
+
+              @Volatile private var awakeUntil = 0L
+
+              private fun handle(text: String) {
+                  val t = text.lowercase(Locale("tr"))
+                  // "alex" Vosk'ta farklı yazılabilir: aleks, eleks, aliks...
+                  val m = Regex("\\b(?:[ae]l[eiı]k[sşz]|alex|n[iıi]k+[oö]|nico)\\b").find(t)
+                  val cmd: String
+                  if (m != null) {
+                      cmd = t.substring(m.range.last + 1).trim()
+                      if (m.value.startsWith("n")) openNikoScreen()
+                  } else if (System.currentTimeMillis() < awakeUntil || System.currentTimeMillis() < NikoState.talkUntil) {
+                      cmd = t   // seslendikten sonra ismi tekrar etmene gerek yok
+                  } else return
+                  if (Regex("^(ekranı kapat|görüntüyü kapat|ekranı gizle|kendini kapat|kapat)$").containsMatchIn(cmd)) {
+                      NikoState.closeScreen = true
+                      return
+                  }
+
+                  val prefs = getSharedPreferences("alex", Context.MODE_PRIVATE)
+                  val key = (prefs.getString("api_key", "") ?: "").trim()
+                  val online = prefs.getBoolean("online", false)
+                  val yerel = Regex(YEREL).containsMatchIn(cmd)
+
+                  // Arama, mesaj, müzik, ses, hava, haber, ansiklopedi
+                  if (extras.matches(cmd, online)) {
+                      work { say(extras.run(cmd, online)) }
+                      return
+                  }
+
+                  // Çevrim içi mod: komut dışı her şeyi internetteki akıllı yapay zekaya sor
+                  if (online && !yerel && cmd.length > 1) {
+                      work {
+                          var a: String? = if (key.isNotEmpty()) askOnline(key, cmd) else null
+                          if (a == null) a = askFree(cmd)
+                          if (a == null) say(offlineAnswer(cmd)) else if (a.isNotEmpty()) say(a)
+                      }
+                      return
+                  }
+
+                  val reply = commands.run(cmd)
+                  val bilinmiyor = reply.startsWith("Bunu tam anlayamadım") || reply.startsWith("Hmm, bunu çözemedim")
+                  val ai = llm
+                  if (bilinmiyor && prefs.getBoolean("web", false) && cmd.length > 2) {
+                      work {
+                          val a = extras.webAnswer(cmd)
+                          if (a != null) say(a) else { val l = llm; say(if (l != null) askLocal(l, cmd) else reply) }
+                      }
+                      return
+                  }
+                  if (bilinmiyor && ai != null && cmd.length > 2) {
+                      work { say(askLocal(ai, cmd)) }
+                      return
+                  }
+                  say(reply)
+                  awakeUntil = speakUntil + 7000   // cevaptan sonra 7 sn daha dinler
+              }
+
+              private fun openNikoScreen() {
+                  if (NikoState.screenOpen) return
+                  try {
+                      val i = Intent(this, NikoScreenActivity::class.java)
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                      startActivity(i)
+                  } catch (e: Throwable) {}
+              }
+
+              private fun work(job: () -> Unit) {
+                  thinking = true
+                  NikoState.thinking = true
+                  NikoState.reply = "Düşünüyorum…"
+                  Thread {
+                      try { job() }
+                      catch (e: Throwable) { say("Bunu düşünürken takıldım, tekrar söyler misin?") }
+                      finally {
+                          thinking = false
+                          NikoState.thinking = false
+                          awakeUntil = speakUntil + 7000
+                      }
+                  }.start()
+              }
+
+              private fun sys(): String {
+                  val n = getSharedPreferences("alex", Context.MODE_PRIVATE).getString("ad", "") ?: ""
+                  return if (n.isEmpty()) SYSTEM else SYSTEM + " Kullanıcının adı: " + n + "."
+              }
+
+              // API anahtarı olmadan ücretsiz servis
+              private fun askFree(q: String): String? {
+                  val a = FreeAi.chat(sys(), hist.takeLast(8), q, 700) ?: return null
+                  val ans = temizle(a)
+                  hist.add(Pair("user", q)); hist.add(Pair("assistant", ans))
+                  while (hist.size > 16) { hist.removeAt(0); hist.removeAt(0) }
+                  return ans
+              }
+
+              private fun offlineAnswer(cmd: String): String {
+                  val reply = commands.run(cmd)
+                  val bilinmiyor = reply.startsWith("Bunu tam anlayamadım") || reply.startsWith("Hmm, bunu çözemedim")
+                  val ai = llm
+                  return if (bilinmiyor && ai != null) askLocal(ai, cmd) else reply
+              }
+
+              private fun askLocal(ai: LlmInference, q: String): String {
+                  val prompt = "<|im_start|>system\n" +
+                      "Sen Alex adında, Türkçe konuşan, samimi bir sesli asistansın. " +
+                      "Cevapların çok kısa olsun, en fazla iki cümle. Bilmediğin şeyi uydurma, bilmiyorum de.<|im_end|>\n" +
+                      "<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n"
+                  return temizle(ai.generateResponse(prompt))
+              }
+
+              // İnternet varsa Claude API'ye sorar. Başarısız olursa null döner, çevrimdışı moda düşülür.
+              private fun askOnline(key: String, q: String): String? {
+                  try {
+                      val msgs = JSONArray()
+                      for (p in hist.takeLast(8)) msgs.put(JSONObject().put("role", p.first).put("content", p.second))
+                      msgs.put(JSONObject().put("role", "user").put("content", q))
+                      val body = JSONObject()
+                          .put("model", ONLINE_MODEL)
+                          .put("max_tokens", 300)
+                          .put("system", sys())
+                          .put("messages", msgs)
+                      val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.connectTimeout = 15000
+                      c.readTimeout = 40000
+                      c.setRequestProperty("content-type", "application/json")
+                      c.setRequestProperty("x-api-key", key)
+                      c.setRequestProperty("anthropic-version", "2023-06-01")
+                      c.doOutput = true
+                      c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                      val code = c.responseCode
+                      if (code == 401) { say("API anahtarın geçersiz görünüyor. Ayarlardan yeniden gir."); return "" }
+                      if (code != 200) return null
+                      val txt = c.inputStream.bufferedReader().readText()
+                      val arr = JSONObject(txt).getJSONArray("content")
+                      val sb = StringBuilder()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          if (o.optString("type") == "text") sb.append(o.optString("text"))
+                      }
+                      val ans = temizle(sb.toString())
+                      hist.add(Pair("user", q)); hist.add(Pair("assistant", ans))
+                      while (hist.size > 16) { hist.removeAt(0); hist.removeAt(0) }
+                      return ans
+                  } catch (e: Throwable) {
+                      return null
+                  }
+              }
+
+              private fun temizle(raw: String): String {
+                  var s = raw.substringBefore("<|im_end|>").replace("<|im_start|>", "")
+                  s = s.replace(Regex("[*#`_]"), "").replace("\n", " ").trim()
+                  if (s.isEmpty()) return "Buna bir cevap bulamadım."
+                  if (s.length > 400) {
+                      val cut = s.substring(0, 400)
+                      val end = maxOf(cut.lastIndexOf('.'), cut.lastIndexOf('!'), cut.lastIndexOf('?'))
+                      s = if (end > 50) cut.substring(0, end + 1) else cut
+                  }
+                  return s
+              }
+
+              // ---- gelen mesaj ve arama ----
+              @Volatile private var ringAnnounced = false
+
+              private fun nameOf(no: String): String? {
+                  if (checkSelfPermission(android.Manifest.permission.READ_CONTACTS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return null
+                  return try {
+                      val uri = android.net.Uri.withAppendedPath(android.provider.ContactsContract.PhoneLookup.CONTENT_FILTER_URI, android.net.Uri.encode(no))
+                      contentResolver.query(uri, arrayOf(android.provider.ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { cur ->
+                          if (cur.moveToFirst()) cur.getString(0) else null
+                      }
+                  } catch (e: Exception) { null }
+              }
+
+              private val smsRx = object : android.content.BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      val mode = getSharedPreferences("alex", Context.MODE_PRIVATE).getInt("oku_sms", 2)
+                      if (mode == 0) return
+                      val msgs = android.provider.Telephony.Sms.Intents.getMessagesFromIntent(i) ?: return
+                      if (msgs.isEmpty()) return
+                      val from = msgs[0].originatingAddress ?: ""
+                      val body = msgs.joinToString("") { it.messageBody ?: "" }
+                      val who = nameOf(from)
+                      val head = if (who != null) "$who mesaj gönderdi." else "Kayıtlı olmayan bir numaradan mesaj geldi."
+                      say(if (mode == 2) head + " " + body.take(300) else head)
+                  }
+              }
+
+              private val phoneRx = object : android.content.BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      if (!getSharedPreferences("alex", Context.MODE_PRIVATE).getBoolean("oku_arama", true)) return
+                      val st = i.getStringExtra(android.telephony.TelephonyManager.EXTRA_STATE) ?: return
+                      if (st != android.telephony.TelephonyManager.EXTRA_STATE_RINGING) { ringAnnounced = false; return }
+                      if (ringAnnounced) return
+                      val no = i.getStringExtra(android.telephony.TelephonyManager.EXTRA_INCOMING_NUMBER)
+                      val canNum = checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                      if (no == null && canNum) return   // numarasız ilk yayın, numaralıyı bekle
+                      ringAnnounced = true
+                      val who = if (no != null) (nameOf(no) ?: "Kayıtlı olmayan numara") else null
+                      say(if (who != null) "$who arıyor." else "Telefon çalıyor.")
+                  }
+              }
+
+              private fun registerPhoneAndSms() {
+                  try {
+                      androidx.core.content.ContextCompat.registerReceiver(this, smsRx,
+                          android.content.IntentFilter("android.provider.Telephony.SMS_RECEIVED"),
+                          androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
+                      androidx.core.content.ContextCompat.registerReceiver(this, phoneRx,
+                          android.content.IntentFilter("android.intent.action.PHONE_STATE"),
+                          androidx.core.content.ContextCompat.RECEIVER_EXPORTED)
+                  } catch (e: Throwable) {}
+              }
+
+              override fun onDestroy() {
+                  try { unregisterReceiver(smsRx) } catch (e: Throwable) {}
+                  try { unregisterReceiver(phoneRx) } catch (e: Throwable) {}
+                  running = false
+                  NikoState.level = 0f
+                  try { llm?.close() } catch (e: Throwable) {}
+                  tts?.shutdown(); wake?.release()
+                  super.onDestroy()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/VideoActivity.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.MediaController
+          import android.widget.Toast
+          import android.widget.VideoView
+
+          class VideoActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  val uri = intent.data
+                  if (uri == null) { finish(); return }
+                  val vv = VideoView(this)
+                  val mc = MediaController(this)
+                  mc.setAnchorView(vv)
+                  vv.setMediaController(mc)
+                  val root = FrameLayout(this)
+                  root.setBackgroundColor(Color.BLACK)
+                  root.addView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+                  setContentView(root)
+                  vv.setVideoURI(uri)
+                  vv.setOnPreparedListener { it.start() }
+                  vv.setOnErrorListener { _, _, _ ->
+                      Toast.makeText(this, "Video açılamadı", Toast.LENGTH_LONG).show()
+                      true
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/GameActivity.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.view.MotionEvent
+          import android.view.View
+
+          class GameActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  setContentView(GameView(this))
+              }
+          }
+
+          class GameView(ctx: Context) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val rnd = java.util.Random()
+              private val dens = resources.displayMetrics.density
+              private var tx = 0f
+              private var ty = 0f
+              private var born = 0L
+              private var startT = 0L
+              private var score = 0
+              private var best = 0
+              private var over = true
+
+              private fun newTarget() {
+                  val m = 70f * dens
+                  tx = m + rnd.nextFloat() * (width - 2 * m)
+                  ty = m * 2.5f + rnd.nextFloat() * (height - m * 4.5f)
+                  born = SystemClock.uptimeMillis()
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action != MotionEvent.ACTION_DOWN) return true
+                  if (over) {
+                      over = false; score = 0
+                      startT = SystemClock.uptimeMillis()
+                      newTarget()
+                  } else {
+                      val age = SystemClock.uptimeMillis() - born
+                      val r = 46f * dens * (1f - 0.7f * age / 1400f) * 1.3f
+                      val dx = e.x - tx; val dy = e.y - ty
+                      if (dx * dx + dy * dy <= r * r) { score++; newTarget() }
+                  }
+                  return true
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val now = SystemClock.uptimeMillis()
+                  p.shader = null
+                  p.style = Paint.Style.FILL
+                  p.color = 0xFF010510.toInt()
+                  c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+                  p.textAlign = Paint.Align.CENTER
+                  val cx = width / 2f
+                  if (!over) {
+                      val left = 30000 - (now - startT)
+                      if (left <= 0) { over = true; if (score > best) best = score }
+                      else {
+                          val age = now - born
+                          if (age > 1400) newTarget()
+                          val a2 = now - born
+                          val r = 46f * dens * (1f - 0.7f * a2 / 1400f)
+                          p.color = 0x5500E5FF
+                          c.drawCircle(tx, ty, r * 1.5f, p)
+                          p.color = 0xFF00E0B0.toInt()
+                          c.drawCircle(tx, ty, r, p)
+                          p.color = 0xFFFFFFFF.toInt()
+                          p.textSize = 28f * dens
+                          c.drawText("Skor: $score", cx, 70f * dens, p)
+                          p.textSize = 18f * dens
+                          c.drawText("${left / 1000 + 1} sn", cx, 100f * dens, p)
+                      }
+                  }
+                  if (over) {
+                      p.color = 0xFF4DB8FF.toInt()
+                      p.textSize = 34f * dens
+                      c.drawText("Hedefi Yakala", cx, height * 0.35f, p)
+                      p.color = 0xFFFFFFFF.toInt()
+                      p.textSize = 20f * dens
+                      c.drawText("30 saniyede en çok hedefe dokun", cx, height * 0.35f + 40f * dens, p)
+                      c.drawText("Son skor: $score   En iyi: $best", cx, height * 0.35f + 80f * dens, p)
+                      p.color = 0xFF7FE9FF.toInt()
+                      c.drawText("Başlamak için dokun", cx, height * 0.35f + 130f * dens, p)
+                  }
+                  postInvalidateOnAnimation()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/MainActivity.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import java.io.File
+          import java.net.URL
+          import java.util.zip.ZipInputStream
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var onlineBtn: Button
+              private lateinit var webBtn: Button
+              private val prefs by lazy { getSharedPreferences("alex", MODE_PRIVATE) }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun styled(label: String, primary: Boolean, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.setAllCaps(false)
+                  b.textSize = 15f
+                  b.setTextColor(Color.WHITE)
+                  val bg: GradientDrawable
+                  if (primary) {
+                      bg = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                          intArrayOf(0xFF1E6BFF.toInt(), 0xFF00D8A0.toInt()))
+                  } else {
+                      bg = GradientDrawable()
+                      bg.setColor(0x2200E5FF)
+                      bg.setStroke(dp(1), 0x8800E5FF.toInt())
+                  }
+                  bg.setCornerRadius(dp(26).toFloat())
+                  b.background = bg
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun full(b: Button): Button {
+                  val lp = LinearLayout.LayoutParams(-1, dp(44))
+                  lp.topMargin = dp(6)
+                  b.layoutParams = lp
+                  return b
+              }
+
+              private fun row(a: Button, b: Button): LinearLayout {
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.HORIZONTAL
+                  val l1 = LinearLayout.LayoutParams(0, dp(40), 1f)
+                  l1.topMargin = dp(6); l1.rightMargin = dp(4)
+                  val l2 = LinearLayout.LayoutParams(0, dp(40), 1f)
+                  l2.topMargin = dp(6); l2.leftMargin = dp(4)
+                  a.layoutParams = l1; b.layoutParams = l2
+                  r.addView(a); r.addView(b)
+                  return r
+              }
+
+              private fun refreshOnline() {
+                  onlineBtn.text = if (prefs.getBoolean("online", false)) "Çevrim içi: Açık" else "Çevrim içi: Kapalı"
+              }
+
+              private fun askKey() {
+                  val et = EditText(this)
+                  et.setSingleLine()
+                  et.hint = "sk-ant-..."
+                  et.inputType = InputType.TYPE_CLASS_TEXT
+                  AlertDialog.Builder(this)
+                      .setTitle("API anahtarı")
+                      .setMessage("console.anthropic.com adresinden aldığın anahtarı yapıştır. Anahtar sadece bu telefonda saklanır.")
+                      .setView(et)
+                      .setPositiveButton("Kaydet") { _, _ ->
+                          val k = et.text.toString().trim()
+                          if (k.isNotEmpty()) {
+                              prefs.edit().putString("api_key", k).putBoolean("online", true).apply()
+                              refreshOnline()
+                              status.text = "Çevrim içi mod açık."
+                          }
+                      }
+                      .setNegativeButton("İptal", null)
+                      .show()
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  window.statusBarColor = 0xFF010510.toInt()
+                  window.navigationBarColor = 0xFF010510.toInt()
+                  window.setBackgroundDrawable(ColorDrawable(0xFF010510.toInt()))
+                  status = TextView(this)
+                  status.text = "Hazır. Başlat'a bas, ekranı kapat, “Alex” ya da “Niko” diye seslen."
+                  status.textSize = 13f
+                  status.gravity = Gravity.CENTER
+                  status.setTextColor(0xFF8FDDF0.toInt())
+                  val panel = LinearLayout(this)
+                  panel.orientation = LinearLayout.VERTICAL
+                  panel.setPadding(dp(20), dp(12), dp(20), dp(12))
+                  panel.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                      intArrayOf(0x00010510, 0xEE010510.toInt()))
+                  panel.addView(status)
+                  panel.addView(full(styled("Alex'i Başlat", true) { begin() }))
+
+                  val stopBtn = styled("Durdur", false) {
+                      stopService(Intent(this, NikoService::class.java))
+                      status.text = "Alex durdu."
+                  }
+                  onlineBtn = styled("", false) {
+                      val now = !prefs.getBoolean("online", false)
+                      if (now && !prefs.getBoolean("online_info", false)) {
+                          AlertDialog.Builder(this).setTitle("Çevrim içi mod")
+                              .setMessage("Söylediklerin yazıya çevrilip internetteki ücretsiz bir yapay zeka servisine gönderilir (API anahtarı girdiysen Claude'a). Şifre, kart numarası gibi özel bilgileri söyleme.")
+                              .setPositiveButton("Anladım, aç") { _, _ ->
+                                  prefs.edit().putBoolean("online_info", true).putBoolean("online", true).apply()
+                                  refreshOnline()
+                              }
+                              .setNegativeButton("İptal", null)
+                              .show()
+                      } else {
+                          prefs.edit().putBoolean("online", now).apply()
+                          refreshOnline()
+                      }
+                  }
+                  refreshOnline()
+                  panel.addView(row(stopBtn, onlineBtn))
+
+                  val keyBtn = styled("Sohbet", false) { startActivity(Intent(this, ChatActivity::class.java)) }
+                  val filmBtn = styled("Film Aç", false) {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE)
+                      i.type = "video/*"
+                      startActivityForResult(i, 77)
+                  }
+                  panel.addView(row(keyBtn, filmBtn))
+
+                  val gameBtn = styled("Oyun", false) {
+                      AlertDialog.Builder(this).setTitle("Oyun seç")
+                          .setItems(arrayOf("Hedefi Yakala", "Adam Asmaca", "Sayı Tahmin", "Hafıza Kartları", "Bilgi Yarışması", "Yılan")) { _, w ->
+                              val games: Array<Class<out Activity>> = arrayOf(GameActivity::class.java, WordGameActivity::class.java,
+                                  NumberGameActivity::class.java, MemoryGameActivity::class.java, QuizActivity::class.java, SnakeActivity::class.java)
+                              startActivity(Intent(this, games[w]))
+                          }.show()
+                  }
+                  val setBtn = styled("Ayarlar", false) { showSettings() }
+                  panel.addView(row(gameBtn, setBtn))
+
+                  webBtn = styled("", false) {
+                      prefs.edit().putBoolean("web", !prefs.getBoolean("web", false)).apply()
+                      refreshWeb()
+                  }
+                  refreshWeb()
+                  val photoBtn = styled("Fotoğraf", false) {
+                      AlertDialog.Builder(this).setTitle("Ödev fotoğrafı")
+                          .setItems(arrayOf("Kamera ile çek", "Galeriden seç")) { _, w -> if (w == 0) takePhoto() else pickPhoto() }
+                          .show()
+                  }
+                  panel.addView(row(webBtn, photoBtn))
+
+                  val root = FrameLayout(this)
+                  NikoState.hue = Themes.hues[prefs.getInt("tema", 0).coerceIn(0, Themes.hues.size - 1)]
+                  root.addView(OrbView(this))
+                  root.addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  setContentView(root)
+              }
+
+              private fun showSettings() {
+                  val smsMode = prefs.getInt("oku_sms", 2)
+                  val items = arrayOf(
+                      "Tema: " + Themes.names[prefs.getInt("tema", 0).coerceIn(0, Themes.names.size - 1)],
+                      "Gelen mesajı oku: " + arrayOf("Kapalı", "Sadece kimden", "Kimden ve içeriği")[smsMode],
+                      "Gelen aramayı söyle: " + (if (prefs.getBoolean("oku_arama", true)) "Açık" else "Kapalı"),
+                      "Ses tonu: " + arrayOf("Normal", "Derin", "İnce")[prefs.getInt("ses", 0).coerceIn(0, 2)],
+                      "Claude API anahtarı (isteğe bağlı)",
+                      "Türkçe ses ayarları")
+                  AlertDialog.Builder(this).setTitle("Ayarlar")
+                      .setItems(items) { _, w ->
+                          when (w) {
+                              0 -> pickTheme()
+                              1 -> { prefs.edit().putInt("oku_sms", (smsMode + 1) % 3).apply(); showSettings() }
+                              2 -> { prefs.edit().putBoolean("oku_arama", !prefs.getBoolean("oku_arama", true)).apply(); showSettings() }
+                              3 -> { prefs.edit().putInt("ses", (prefs.getInt("ses", 0) + 1) % 3).apply(); showSettings() }
+                              4 -> askKey()
+                              else -> {
+                                  try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+                                  catch (e: Exception) { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+                              }
+                          }
+                      }
+                      .setNegativeButton("Kapat", null)
+                      .show()
+              }
+
+              private fun pickTheme() {
+                  AlertDialog.Builder(this).setTitle("Tema seç")
+                      .setItems(Themes.names) { _, w ->
+                          prefs.edit().putInt("tema", w).apply()
+                          NikoState.hue = Themes.hues[w]
+                      }
+                      .show()
+              }
+
+              private fun refreshWeb() {
+                  webBtn.text = if (prefs.getBoolean("web", false)) "Web modu: Açık" else "Web modu: Kapalı"
+              }
+
+              private fun camFile(): File {
+                  val dir = getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES) ?: filesDir
+                  dir.mkdirs()
+                  return File(dir, "odev.jpg")
+              }
+
+              private fun camUri(): android.net.Uri =
+                  androidx.core.content.FileProvider.getUriForFile(this, "com.niko.asistan.fp", camFile())
+
+              private fun showPhoto(u: android.net.Uri) {
+                  val i = Intent(this, PhotoActivity::class.java)
+                  i.data = u
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  startActivity(i)
+              }
+
+              private fun pickPhoto() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "image/*"
+                  startActivityForResult(i, 79)
+              }
+
+              private fun takePhoto() {
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 2)
+                      status.text = "Kamera izni ver, sonra Fotoğraf > Kamera ile çek'e tekrar bas."
+                      return
+                  }
+                  try {
+                      val i = Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                      i.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, camUri())
+                      i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      startActivityForResult(i, 78)
+                  } catch (e: Exception) {
+                      status.text = "Kamera açılamadı: ${e.message}"
+                  }
+              }
+
+              private fun askOverlay() {
+                  if (android.provider.Settings.canDrawOverlays(this) || prefs.getBoolean("overlay_asked", false)) return
+                  prefs.edit().putBoolean("overlay_asked", true).apply()
+                  AlertDialog.Builder(this)
+                      .setTitle("Uygulama açabilmem için")
+                      .setMessage("Alex'in arka planda uygulama açabilmesi için 'Diğer uygulamaların üzerinde göster' iznini ver.")
+                      .setPositiveButton("Ayarı aç") { _, _ ->
+                          startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              android.net.Uri.parse("package:" + packageName)))
+                      }
+                      .setNegativeButton("Şimdi değil", null)
+                      .show()
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  val uri = data?.data
+                  if (req == 78 && res == RESULT_OK) showPhoto(camUri())
+                  if (req == 79 && res == RESULT_OK && uri != null) showPhoto(uri)
+                  if (req == 77 && res == RESULT_OK && uri != null) {
+                      val i = Intent(this, VideoActivity::class.java)
+                      i.data = uri
+                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      startActivity(i)
+                  }
+              }
+
+              private fun begin() {
+                  ActivityCompat.requestPermissions(this,
+                      arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA,
+                          Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.READ_CONTACTS,
+                          Manifest.permission.CALL_PHONE, Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS,
+                          Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG), 1)
+                  val base = File(getExternalFilesDir(null), "model")
+                  if (findModelRoot(base) != null) { launch(); return }
+                  status.text = "Ses modeli hazırlanıyor, ekranı kapatma…"
+                  Thread {
+                      try {
+                          // 1) APK'nın içindeki modeli kopyala (internet gerekmez)
+                          base.deleteRecursively(); base.mkdirs()
+                          copyAsset("model", base)
+                          if (findModelRoot(base) == null) throw Exception("APK içinde model yok")
+                          runOnUiThread { launch() }
+                      } catch (e: Exception) {
+                          // 2) olmazsa internetten indir
+                          try {
+                              runOnUiThread { status.text = "Ses modeli indiriliyor (~37 MB)…" }
+                              download(base)
+                              runOnUiThread { launch() }
+                          } catch (e2: Exception) {
+                              runOnUiThread { status.text = "Model hatası: ${e.message} / ${e2.javaClass.simpleName} ${e2.message}" }
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun copyAsset(path: String, dest: File) {
+                  val list = assets.list(path) ?: emptyArray()
+                  if (list.isEmpty()) {
+                      dest.parentFile?.mkdirs()
+                      assets.open(path).use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                  } else {
+                      dest.mkdirs()
+                      for (n in list) copyAsset("$path/$n", File(dest, n))
+                  }
+              }
+
+              private fun launch() {
+                  status.text = "Alex dinliyor. Ekranı kapatabilirsin."
+                  ContextCompat.startForegroundService(this, Intent(this, NikoService::class.java))
+                  askOverlay()
+              }
+
+              private fun download(dest: File) {
+                  val urls = listOf(
+                      "https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip",
+                      "https://huggingface.co/rhasspy/vosk-models/resolve/main/tr/vosk-model-small-tr-0.3.zip")
+                  var last: Exception? = null
+                  for (u in urls) {
+                      try {
+                          fetch(u, dest)
+                          if (findModelRoot(dest) != null) return
+                          throw Exception("zip içinde model yok")
+                      } catch (e: Exception) { last = e }
+                  }
+                  throw last ?: Exception("bilinmeyen hata")
+              }
+
+              private fun fetch(u: String, dest: File) {
+                  dest.deleteRecursively(); dest.mkdirs()
+                  val c = URL(u).openConnection() as java.net.HttpURLConnection
+                  c.instanceFollowRedirects = true
+                  c.connectTimeout = 20000; c.readTimeout = 30000
+                  c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                  if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode}")
+                  var count = 0
+                  ZipInputStream(c.inputStream.buffered()).use { zin ->
+                      var e = zin.nextEntry
+                      while (e != null) {
+                          val f = File(dest, e.name)
+                          if (!f.canonicalPath.startsWith(dest.canonicalPath)) throw SecurityException("zip")
+                          if (e.isDirectory) f.mkdirs() else {
+                              f.parentFile?.mkdirs()
+                              f.outputStream().use { zin.copyTo(it) }
+                              count++
+                              if (count % 5 == 0) runOnUiThread { status.text = "İndiriliyor… $count dosya" }
+                          }
+                          e = zin.nextEntry
+                      }
+                  }
+                  if (count == 0) throw Exception("zip boş geldi")
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/Extras.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.ContactsContract
+          import android.telecom.TelecomManager
+          import android.telephony.SmsManager
+          import android.view.KeyEvent
+          import android.app.ActivityManager
+          import android.os.BatteryManager
+          import android.os.Environment
+          import android.os.StatFs
+          import android.provider.AlarmClock
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.util.Locale
+
+          // Arama, mesaj, müzik, ses, hava, haber, ansiklopedi. Arama ve mesaj her zaman onay ister.
+          class Extras(private val ctx: Context) {
+              private val tr = Locale("tr", "TR")
+              private val prefs = ctx.getSharedPreferences("alex", Context.MODE_PRIVATE)
+              private val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+              private var pending: (() -> String)? = null
+              private var awaitSms: Pair<String, String>? = null
+
+              private val yesSet = setOf("evet", "tamam", "olur", "gönder", "ara", "aynen", "onaylıyorum", "tabii")
+              private val noSet = setOf("hayır", "vazgeç", "iptal", "yok", "olmaz", "dur", "istemiyorum")
+
+              private val rCity = Regex("şehrim\\s+(\\S+)")
+              private val rCall = Regex("^(\\S+(?:\\s\\S+)?)\\s+(?:ara|arar mısın|arasana|arayabilir misin)$")
+              private val rSms = Regex("^(\\S+(?:\\s\\S+)?)\\s+(?:mesaj|sms)\\s+(?:at|gönder|yaz|yolla|atar mısın)(?:\\s+(.+))?$")
+              private val rPlay = Regex("(müzi|şarkı)\\S*\\s+(çal|aç|başlat|devam)")
+              private val rPause = Regex("(müzi|şarkı)\\S*\\s+(durdur|duraklat|kapat|sustur)")
+              private val rNext = Regex("(sonraki|diğer|başka)\\s+şarkı|(şarkı|müzi)\\S*\\s+(geç|değiştir)")
+              private val rPrev = Regex("önceki\\s+şarkı|(şarkı|müzi)\\S*\\s+geri")
+              private val rVolMax = Regex("(^|\\s)ses\\S*\\s+(sonuna|en yüksek|maksimum|tam)")
+              private val rVolUp = Regex("(^|\\s)ses\\S*\\s+(aç|yükselt|artır)")
+              private val rVolDown = Regex("(^|\\s)ses\\S*\\s+(kıs|azalt|düşür)")
+              private val rWeather = Regex("hava\\s+(nasıl|durumu)|kaç derece|yağmur yağacak mı|havadurumu")
+              private val rNews = Regex("haberleri?\\s+(oku|söyle|anlat|ver)|^haberler$|son dakika|manşet|gündemde ne var")
+
+              private val rWeb = Regex("(?:internet\\S*|google\\S*|gugıl\\S*|gugil\\S*|web\\S*)\\s+(?:ara|bak|araştır)\\S*\\s+(.+)$")
+              private val rResearch = Regex("^(.+?)\\s+(?:araştır|araştırır mısın|araştırsana)$")
+              private val rOpen = Regex("^(.+?)\\s+(?:uygulamasını\\s+|uygulamasi\\s+)?(?:aç|açar mısın|açsana|başlat|çalıştır)$")
+              private val appAlias = mapOf("yutup" to "youtube", "yutub" to "youtube", "vatsap" to "whatsapp", "votsap" to "whatsapp",
+                  "vatsapı" to "whatsapp", "spotifay" to "spotify", "rehber" to "kişiler", "tarayıcı" to "chrome",
+                  "hesapmakinesi" to "hesapmakinesi", "galeri" to "galeri", "kamera" to "kamera")
+              private val noApp = setOf("fener", "feneri", "ışık", "ışığı", "alarm", "alarmı", "ses", "sesi", "müzik", "müziği", "şarkı", "şarkıyı")
+
+              private val rBrief = Regex("günlük özet|durum raporu|bugün neler var|özet ver|günün özeti|sabah raporu")
+              private val rStatus = Regex("sistem durumu|sistemi kontrol|telefon durumu|sistem raporu")
+              private val rNoteAdd = Regex("^(?:not al|not et|şunu hatırla|bunu hatırla)\\s+(.+)$")
+              private val rNoteRead = Regex("notlarımı oku|notlarım neler|notlarım ne|ne not almıştım|notları oku|notlarımı söyle")
+              private val rNoteClear = Regex("notlarımı sil|notları sil|tüm notları sil")
+              private val rTimer = Regex("zamanlayıcı|sayaç|geri sayım")
+              private val numWords = mapOf("sıfır" to 0, "bir" to 1, "iki" to 2, "üç" to 3, "dört" to 4, "beş" to 5, "altı" to 6,
+                  "yedi" to 7, "sekiz" to 8, "dokuz" to 9, "on" to 10, "yirmi" to 20, "otuz" to 30, "kırk" to 40, "elli" to 50,
+                  "altmış" to 60, "yetmiş" to 70, "seksen" to 80, "doksan" to 90)
+
+              private fun words(c: String): List<String> = c.split(Regex("[^a-zçğıöşü0-9]+")).filter { it.isNotEmpty() }
+              private fun isYes(c: String): Boolean = words(c).any { it in yesSet }
+              private fun isNo(c: String): Boolean = words(c).any { it in noSet }
+              private fun granted(p: String): Boolean = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+              private fun wikiSubject(c: String): String? {
+                  val m = Regex("^(.+?)\\s+(?:nedir|kimdir|ne demek|nerededir)$").find(c)
+                      ?: Regex("^(.+?)\\s+hakkında\\s+(?:bilgi|anlat)\\S*").find(c)
+                      ?: return null
+                  val s = m.groupValues[1].trim()
+                  if (s.length < 3 || s in setOf("adın", "ismin", "senin adın", "senin ismin", "bu", "şu", "o", "saat", "bugün", "hava")) return null
+                  return s
+              }
+
+              private fun kind(c: String, ai: Boolean): String? {
+                  if (rCity.containsMatchIn(c)) return "city"
+                  if (rBrief.containsMatchIn(c)) return "brief"
+                  if (rStatus.containsMatchIn(c)) return "status"
+                  if (rNoteAdd.containsMatchIn(c)) return "noteadd"
+                  if (rNoteRead.containsMatchIn(c)) return "noteread"
+                  if (rNoteClear.containsMatchIn(c)) return "noteclear"
+                  if ((c.contains("hatırlat") || rTimer.containsMatchIn(c)) && parseDuration(c) != null) return "remind"
+                  if (rWeb.containsMatchIn(c) || rResearch.containsMatchIn(c)) return "web"
+                  if (rSms.containsMatchIn(c)) return "sms"
+                  if (rCall.containsMatchIn(c) && !c.contains("alarm")) return "call"
+                  if (rPlay.containsMatchIn(c)) return "play"
+                  if (rPause.containsMatchIn(c)) return "pause"
+                  if (rNext.containsMatchIn(c)) return "next"
+                  if (rPrev.containsMatchIn(c)) return "prev"
+                  if (rVolMax.containsMatchIn(c)) return "volmax"
+                  if (rVolUp.containsMatchIn(c)) return "volup"
+                  if (rVolDown.containsMatchIn(c)) return "voldown"
+                  if (appName(c) != null && findApp(appName(c)!!) != null) return "openapp"
+                  if (rWeather.containsMatchIn(c)) return "weather"
+                  if (rNews.containsMatchIn(c)) return "news"
+                  if (!ai && wikiSubject(c) != null) return "wiki"
+                  return null
+              }
+
+              // Bu cümleyi ben mi karşılayacağım?
+              fun matches(cmd: String, ai: Boolean): Boolean {
+                  val c = cmd.lowercase(tr).trim()
+                  if (awaitSms != null) return true
+                  if (pending != null) {
+                      if (isYes(c) || isNo(c)) return true
+                      pending = null
+                  }
+                  return kind(c, ai) != null
+              }
+
+              fun run(cmd: String, ai: Boolean): String {
+                  val c = cmd.lowercase(tr).trim()
+                  try {
+                      awaitSms?.let { (ad, no) ->
+                          awaitSms = null
+                          if (isNo(c) && words(c).size <= 2) return "Tamam, vazgeçtim."
+                          val body = c.replaceFirstChar { it.titlecase(tr) }
+                          pending = { sms(no, body) }
+                          return "$ad kişisine şunu göndereyim mi: $body. Evet ya da hayır de."
+                      }
+                      pending?.let { p ->
+                          pending = null
+                          if (isYes(c)) return p()
+                          return "Tamam, vazgeçtim."
+                      }
+                      return when (kind(c, ai)) {
+                          "city" -> setCity(c)
+                          "call" -> callCmd(c)
+                          "sms" -> smsCmd(c)
+                          "play" -> { key(KeyEvent.KEYCODE_MEDIA_PLAY); "Müzik komutu gönderildi. Açık bir müzik uygulaması varsa çalmaya başlar." }
+                          "pause" -> { key(KeyEvent.KEYCODE_MEDIA_PAUSE); "Müziği durdurdum." }
+                          "next" -> { key(KeyEvent.KEYCODE_MEDIA_NEXT); "Sonraki şarkıya geçtim." }
+                          "prev" -> { key(KeyEvent.KEYCODE_MEDIA_PREVIOUS); "Önceki şarkıya döndüm." }
+                          "volup" -> { volume(AudioManager.ADJUST_RAISE); "Sesi açtım." }
+                          "voldown" -> { volume(AudioManager.ADJUST_LOWER); "Sesi kıstım." }
+                          "volmax" -> {
+                              audio.setStreamVolume(AudioManager.STREAM_MUSIC, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC), AudioManager.FLAG_SHOW_UI)
+                              "Ses en yükseğe alındı."
+                          }
+                          "web" -> {
+                              val q = rWeb.find(c)?.groupValues?.get(1) ?: rResearch.find(c)!!.groupValues[1]
+                              webAnswer(q) ?: "İnternete ulaşamadım."
+                          }
+                          "openapp" -> openAppCmd(c)
+                          "brief" -> brief()
+                          "status" -> status()
+                          "noteadd" -> addNote(c)
+                          "noteread" -> readNotes()
+                          "noteclear" -> clearNotes()
+                          "remind" -> remind(c)
+                          "weather" -> weather(c)
+                          "news" -> news()
+                          "wiki" -> wiki(wikiSubject(c) ?: c)
+                          else -> "Bunu yapamadım."
+                      }
+                  } catch (e: Exception) {
+                      return "İnternete ya da isteğe ulaşamadım."
+                  }
+              }
+
+              private fun setCity(c: String): String {
+                  val n = rCity.find(c)!!.groupValues[1].replaceFirstChar { it.titlecase(tr) }
+                  prefs.edit().putString("sehir", n).apply()
+                  return "Tamam, şehrin $n olarak kaydedildi."
+              }
+
+              // ---- rehber, arama, mesaj ----
+              private fun findContact(name: String): List<Pair<String, String>> {
+                  if (!granted(Manifest.permission.READ_CONTACTS)) return emptyList()
+                  val dn = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+                  var cand = name.trim()
+                  while (cand.length >= 3) {
+                      val cap = cand.replaceFirstChar { it.titlecase(tr) }
+                      val res = ArrayList<Pair<String, String>>()
+                      val cur = ctx.contentResolver.query(
+                          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          arrayOf(dn, ContactsContract.CommonDataKinds.Phone.NUMBER),
+                          "$dn LIKE ? OR $dn LIKE ? OR $dn LIKE ? OR $dn LIKE ?",
+                          arrayOf("$cand%", "% $cand%", "$cap%", "% $cap%"), null)
+                      cur?.use { while (it.moveToNext() && res.size < 5) res.add(Pair(it.getString(0) ?: "", it.getString(1) ?: "")) }
+                      if (res.isNotEmpty()) return res
+                      cand = cand.dropLast(1)   // "aliye" -> "aliy" -> "ali"
+                  }
+                  return emptyList()
+              }
+
+              private fun callCmd(c: String): String {
+                  val name = rCall.find(c)!!.groupValues[1]
+                  val list = findContact(name)
+                  if (list.isEmpty()) return "Rehberde $name adında birini bulamadım. Rehber izni verilmiş mi kontrol et."
+                  val ad = list[0].first
+                  val no = list[0].second
+                  pending = { call(no) }
+                  return "$ad kişisini arayayım mı? Evet ya da hayır de."
+              }
+
+              private fun smsCmd(c: String): String {
+                  val m = rSms.find(c)!!
+                  val name = m.groupValues[1]
+                  val body = m.groupValues[2].trim()
+                  val list = findContact(name)
+                  if (list.isEmpty()) return "Rehberde $name adında birini bulamadım. Rehber izni verilmiş mi kontrol et."
+                  val ad = list[0].first
+                  val no = list[0].second
+                  if (body.isEmpty()) {
+                      awaitSms = Pair(ad, no)
+                      return "$ad kişisine ne yazayım?"
+                  }
+                  val text = body.replaceFirstChar { it.titlecase(tr) }
+                  pending = { sms(no, text) }
+                  return "$ad kişisine şunu göndereyim mi: $text. Evet ya da hayır de."
+              }
+
+              private fun call(no: String): String {
+                  if (!granted(Manifest.permission.CALL_PHONE)) return "Arama izni verilmemiş. Uygulamayı açıp izin ver."
+                  return try {
+                      val tm = ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                      tm.placeCall(Uri.fromParts("tel", no, null), null)
+                      "Arıyorum."
+                  } catch (e: Exception) {
+                      try {
+                          val i = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", no, null))
+                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          ctx.startActivity(i)
+                          "Arıyorum."
+                      } catch (e2: Exception) {
+                          "Arama başlatılamadı."
+                      }
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun sms(no: String, body: String): String {
+                  if (!granted(Manifest.permission.SEND_SMS)) return "Mesaj izni verilmemiş. Uygulamayı açıp izin ver."
+                  return try {
+                      val sm = if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(SmsManager::class.java) else SmsManager.getDefault()
+                      sm.sendMultipartTextMessage(no, null, sm.divideMessage(body), null, null)
+                      "Mesaj gönderildi."
+                  } catch (e: Exception) {
+                      "Mesaj gönderilemedi."
+                  }
+              }
+
+              // ---- müzik ve ses ----
+              private fun key(code: Int) {
+                  audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+                  audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+              }
+
+              private fun volume(dir: Int) {
+                  for (i in 0 until 3) audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+              }
+
+              // ---- internet (anahtarsız) ----
+              private fun get(u: String): String {
+                  val c = URL(u).openConnection() as HttpURLConnection
+                  c.connectTimeout = 12000
+                  c.readTimeout = 15000
+                  c.setRequestProperty("User-Agent", "AlexAsistan/1.0 (Android)")
+                  if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode}")
+                  return c.inputStream.bufferedReader().readText()
+              }
+
+              private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+              private fun geocode(cand: String): Triple<String, Double, Double>? {
+                  val j = JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?name=" + enc(cand) + "&count=1&language=tr&format=json"))
+                  val arr = j.optJSONArray("results") ?: return null
+                  if (arr.length() == 0) return null
+                  val r = arr.getJSONObject(0)
+                  val nm = r.optString("name")
+                  val l = nm.lowercase(tr)
+                  if (!(l.startsWith(cand) || cand.startsWith(l))) return null
+                  return Triple(nm, r.getDouble("latitude"), r.getDouble("longitude"))
+              }
+
+              private fun wcode(c: Int): String = when (c) {
+                  0 -> "açık"
+                  1, 2 -> "az bulutlu"
+                  3 -> "kapalı"
+                  45, 48 -> "sisli"
+                  51, 53, 55, 56, 57 -> "çiseliyor"
+                  61, 63, 65, 66, 67 -> "yağmurlu"
+                  71, 73, 75, 77, 85, 86 -> "karlı"
+                  80, 81, 82 -> "sağanak yağışlı"
+                  95, 96, 99 -> "gök gürültülü fırtınalı"
+                  else -> "değişken"
+              }
+
+              private fun weather(c: String): String {
+                  val stop = setOf("hava", "durumu", "nasıl", "bugün", "yarın", "için", "kaç", "derece", "ne", "var", "olacak",
+                      "mı", "mi", "bu", "şu", "şimdi", "dışarısı", "dışarıda", "bana", "söyle", "yağmur", "yağacak", "alex",
+                      "acaba", "peki", "bir", "de", "da", "havadurumu")
+                  var city: String? = words(c).firstOrNull { it !in stop }
+                  if (city == null) city = (prefs.getString("sehir", "") ?: "").lowercase(tr)
+                  if (city.isNullOrEmpty()) return "Hangi şehir? Şehrim İstanbul diye söyle, kaydedeyim."
+                  val stripped = city.replace(Regex("(daki|deki|da|de|ta|te|nın|nin|nun|nün)$"), "")
+                  val cands = listOf(city, stripped, city.dropLast(1), city.dropLast(2)).filter { it.length >= 3 }.distinct()
+                  var found: Triple<String, Double, Double>? = null
+                  for (cand in cands) {
+                      found = geocode(cand)
+                      if (found != null) break
+                  }
+                  if (found == null) return "$city diye bir yer bulamadım."
+                  val name = found.first
+                  val j = JSONObject(get("https://api.open-meteo.com/v1/forecast?latitude=" + found.second + "&longitude=" + found.third +
+                      "&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1"))
+                  val cur = j.getJSONObject("current")
+                  val d = j.getJSONObject("daily")
+                  val t = Math.round(cur.getDouble("temperature_2m")).toInt()
+                  val code = cur.getInt("weather_code")
+                  val mx = Math.round(d.getJSONArray("temperature_2m_max").getDouble(0)).toInt()
+                  val mn = Math.round(d.getJSONArray("temperature_2m_min").getDouble(0)).toInt()
+                  return "$name için şu an $t derece, ${wcode(code)}. Bugün en düşük $mn, en yüksek $mx derece."
+              }
+
+              private fun decode(s: String): String = s.replace("<![CDATA[", "").replace("]]>", "")
+                  .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+                  .replace("&lt;", "<").replace("&gt;", ">").trim()
+
+              private fun news(): String {
+                  val xml = get("https://news.google.com/rss?hl=tr&gl=TR&ceid=TR:tr")
+                  val titles = Regex("<item>.*?<title>(.*?)</title>", RegexOption.DOT_MATCHES_ALL).findAll(xml)
+                      .map { decode(it.groupValues[1]).substringBeforeLast(" - ") }
+                      .take(4).toList()
+                  if (titles.isEmpty()) return "Haber başlıklarını alamadım."
+                  return "Güncel başlıklar. " + titles.joinToString(". ")
+              }
+
+              private fun wiki(q: String): String {
+                  val s = JSONObject(get("https://tr.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc(q) + "&format=json&srlimit=1"))
+                  val arr = s.getJSONObject("query").getJSONArray("search")
+                  if (arr.length() == 0) return "$q hakkında bir şey bulamadım."
+                  val title = arr.getJSONObject(0).getString("title")
+                  val r = JSONObject(get("https://tr.wikipedia.org/api/rest_v1/page/summary/" + enc(title).replace("+", "%20")))
+                  var t = r.optString("extract").replace(Regex("\\([^)]*\\)"), "").replace(Regex("\\s+"), " ").trim()
+                  if (t.isEmpty()) return "$title için özet bulamadım."
+                  if (t.length > 350) {
+                      val cut = t.substring(0, 350)
+                      val e = cut.lastIndexOf('.')
+                      t = if (e > 80) cut.substring(0, e + 1) else cut
+                  }
+                  return t
+              }
+
+              // ---- uygulama açma ----
+              private fun norm(x: String): String = x.lowercase(tr).filter { it.isLetterOrDigit() }
+
+              private fun appName(c: String): String? {
+                  val m = rOpen.find(c) ?: return null
+                  val n = m.groupValues[1].trim()
+                  if (n.isEmpty() || words(n).any { it in noApp }) return null
+                  return n
+              }
+
+              private fun findApp(name: String): Pair<String, String>? {
+                  val pm = ctx.packageManager
+                  val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(launch, 0).map { Pair(norm(it.loadLabel(pm).toString()), Pair(it.loadLabel(pm).toString(), it.activityInfo.packageName)) }
+                  var cand = norm(name)
+                  while (cand.length >= 3) {
+                      val key = appAlias[cand] ?: cand
+                      apps.firstOrNull { it.first == key }?.let { return it.second }
+                      apps.firstOrNull { it.first.startsWith(key) }?.let { return it.second }
+                      cand = cand.dropLast(1)   // "youtubeu" -> "youtube"
+                  }
+                  return null
+              }
+
+              private fun openAppCmd(c: String): String {
+                  val name = appName(c) ?: return "Hangi uygulama?"
+                  val app = findApp(name) ?: return "$name uygulamasını bulamadım."
+                  val i = ctx.packageManager.getLaunchIntentForPackage(app.second) ?: return "${app.first} açılamadı."
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  return try {
+                      ctx.startActivity(i)
+                      "${app.first} açılıyor."
+                  } catch (e: Exception) {
+                      "${app.first} açılamadı."
+                  }
+              }
+
+              // ---- web modu (anahtarsız) ----
+              fun webAnswer(q: String): String? {
+                  return try {
+                      val sn = WebSearch.snippets(q, 2)
+                      if (sn.isNotEmpty()) {
+                          var t = sn.joinToString(" ")
+                          if (t.length > 380) {
+                              val cut = t.substring(0, 380)
+                              val e = cut.lastIndexOf('.')
+                              t = if (e > 80) cut.substring(0, e + 1) else cut
+                          }
+                          t
+                      } else wiki(q)
+                  } catch (e: Exception) {
+                      try { wiki(q) } catch (e2: Exception) { null }
+                  }
+              }
+
+              // ---- Jarvis tarzı: günlük özet, sistem durumu ----
+              private fun battery(): Pair<Int, Boolean> {
+                  val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                  return Pair(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), bm.isCharging)
+              }
+
+              private fun brief(): String {
+                  val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                  val hello = if (h < 5) "İyi geceler" else if (h < 12) "Günaydın" else if (h < 18) "İyi günler" else "İyi akşamlar"
+                  val ad = prefs.getString("ad", "") ?: ""
+                  val sb = StringBuilder(hello)
+                  if (ad.isNotEmpty()) sb.append(" ").append(ad)
+                  sb.append(". Bugün ").append(SimpleDateFormat("d MMMM EEEE", tr).format(Date())).append(". ")
+                  val (pct, ch) = battery()
+                  sb.append("Pil yüzde ").append(pct).append(if (ch) ", şarj oluyor. " else ". ")
+                  val n = notes().size
+                  if (n > 0) sb.append("Kayıtlı $n notun var. ")
+                  if (!(prefs.getString("sehir", "") ?: "").isEmpty()) {
+                      try { sb.append(weather("hava")).append(" ") } catch (e: Exception) {}
+                  }
+                  try { sb.append(news()) } catch (e: Exception) {}
+                  return sb.toString().trim()
+              }
+
+              private fun status(): String {
+                  val (pct, ch) = battery()
+                  val st = StatFs(Environment.getDataDirectory().path)
+                  val freeGb = st.availableBytes / 1e9
+                  val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                  val mi = ActivityManager.MemoryInfo()
+                  am.getMemoryInfo(mi)
+                  val freeRam = mi.availMem / 1e9
+                  val totalRam = mi.totalMem / 1e9
+                  return "Tüm sistemler çalışıyor. Pil yüzde $pct" + (if (ch) ", şarj oluyor" else "") +
+                      ". Boş depolama " + "%.1f".format(tr, freeGb) + " gigabayt. Boş bellek " +
+                      "%.1f".format(tr, freeRam) + " gigabayt, toplam " + "%.1f".format(tr, totalRam) + "."
+              }
+
+              // ---- notlar ----
+              private fun notes(): List<String> = (prefs.getString("notlar", "") ?: "").split("\n").filter { it.isNotBlank() }
+
+              private fun addNote(c: String): String {
+                  val t = rNoteAdd.find(c)!!.groupValues[1].trim().replaceFirstChar { it.titlecase(tr) }
+                  prefs.edit().putString("notlar", (notes() + t).takeLast(50).joinToString("\n")).apply()
+                  return "Not aldım: $t."
+              }
+
+              private fun readNotes(): String {
+                  val n = notes()
+                  if (n.isEmpty()) return "Henüz kayıtlı bir notun yok."
+                  val sb = StringBuilder("${n.size} notun var. ")
+                  n.takeLast(6).forEachIndexed { i, t -> sb.append("${i + 1}. $t. ") }
+                  return sb.toString().trim()
+              }
+
+              private fun clearNotes(): String {
+                  prefs.edit().remove("notlar").apply()
+                  return "Tüm notlarını sildim."
+              }
+
+              // ---- hatırlatıcı ve zamanlayıcı ----
+              private fun parseDuration(c: String): Pair<Long, String>? {
+                  val ws = words(c)
+                  val unitIdx = ws.indexOfFirst { it == "saniye" || it == "dakika" || it == "dk" || it == "saat" || it == "dakikalık" || it == "saatlik" }
+                  if (unitIdx <= 0) return null
+                  val unit = ws[unitIdx]
+                  var j = unitIdx - 1
+                  var total = 0.0
+                  var seen = false
+                  var half = false
+                  while (j >= 0) {
+                      val w = ws[j]
+                      if (w == "buçuk") { half = true; j--; continue }
+                      if (w == "yarım") { total += 0.5; seen = true; j--; break }
+                      val n = w.toIntOrNull() ?: numWords[w]
+                      if (n == null) break
+                      total += n
+                      seen = true
+                      j--
+                  }
+                  if (half) { total += 0.5; seen = true }
+                  if (!seen || total <= 0) return null
+                  val mult = if (unit.startsWith("saniye")) 1.0 else if (unit.startsWith("saat")) 3600.0 else 60.0
+                  val rest = ws.filterIndexed { idx, w ->
+                      (idx <= j || idx > unitIdx) &&
+                          !(w.startsWith("hatırlat") || w == "zamanlayıcı" || w == "sayaç" || w == "kur" || w == "sonra" || w == "bana" || w == "için")
+                  }
+                  var msg = rest.joinToString(" ").trim()
+                  if (msg.isEmpty()) msg = "Hatırlatıcı"
+                  return Pair(Math.round(total * mult), msg.replaceFirstChar { it.titlecase(tr) })
+              }
+
+              private fun humanDur(sec: Long): String {
+                  if (sec < 60) return "$sec saniye"
+                  if (sec < 3600) return "${sec / 60} dakika"
+                  val h = sec / 3600
+                  val m = (sec % 3600) / 60
+                  return if (m == 0L) "$h saat" else "$h saat $m dakika"
+              }
+
+              private fun remind(c: String): String {
+                  val (sec, msg) = parseDuration(c) ?: return "Süreyi anlayamadım."
+                  if (sec < 1 || sec > 86400) return "Süreyi anlayamadım."
+                  val i = Intent(AlarmClock.ACTION_SET_TIMER)
+                  i.putExtra(AlarmClock.EXTRA_LENGTH, sec.toInt())
+                  i.putExtra(AlarmClock.EXTRA_MESSAGE, msg)
+                  i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  ctx.startActivity(i)
+                  return "Tamam, " + humanDur(sec) + " sonra hatırlatacağım: " + msg + "."
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/WordGameActivity.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.graphics.drawable.ColorDrawable
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.util.Locale
+
+          class WordGameActivity : Activity() {
+              private val tr = Locale("tr", "TR")
+              private val words = listOf("telefon", "bilgisayar", "kitap", "müzik", "uzay", "gezegen", "okyanus", "kaplan",
+                  "kelebek", "çikolata", "yıldız", "orman", "bisiklet", "televizyon", "pencere", "güneş", "bulut", "deniz",
+                  "robot", "anahtar", "çiçek", "mutfak", "gökkuşağı", "öğretmen", "arkadaş", "şemsiye", "kütüphane", "balon")
+              private val rnd = java.util.Random()
+              private var word = "robot"
+              private val guessed = HashSet<Char>()
+              private var wrong = 0
+              private val maxWrong = 7
+              private lateinit var wordView: TextView
+              private lateinit var info: TextView
+              private val buttons = ArrayList<Button>()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  window.setBackgroundDrawable(ColorDrawable(0xFF010510.toInt()))
+                  val d = resources.displayMetrics.density
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding((16 * d).toInt(), (40 * d).toInt(), (16 * d).toInt(), (16 * d).toInt())
+
+                  val title = TextView(this)
+                  title.text = "Adam Asmaca"
+                  title.textSize = 26f
+                  title.gravity = Gravity.CENTER
+                  title.setTextColor(0xFF4DB8FF.toInt())
+                  root.addView(title)
+
+                  info = TextView(this)
+                  info.textSize = 16f
+                  info.gravity = Gravity.CENTER
+                  info.setTextColor(0xFF7FE9FF.toInt())
+                  info.setPadding(0, (8 * d).toInt(), 0, (8 * d).toInt())
+                  root.addView(info)
+
+                  wordView = TextView(this)
+                  wordView.textSize = 34f
+                  wordView.gravity = Gravity.CENTER
+                  wordView.setTextColor(Color.WHITE)
+                  wordView.setPadding(0, (16 * d).toInt(), 0, (24 * d).toInt())
+                  root.addView(wordView)
+
+                  val letters = "abcçdefgğhıijklmnoöprsştuüvyz"
+                  var row: LinearLayout? = null
+                  for ((i, ch) in letters.withIndex()) {
+                      if (i % 6 == 0) {
+                          row = LinearLayout(this)
+                          row.orientation = LinearLayout.HORIZONTAL
+                          root.addView(row)
+                      }
+                      val bt = Button(this)
+                      bt.text = ch.toString().uppercase(tr)
+                      bt.setAllCaps(false)
+                      bt.textSize = 16f
+                      bt.setOnClickListener { guess(ch, bt) }
+                      row!!.addView(bt, LinearLayout.LayoutParams(0, (50 * d).toInt(), 1f))
+                      buttons.add(bt)
+                  }
+
+                  val again = Button(this)
+                  again.text = "Yeni Oyun"
+                  again.setAllCaps(false)
+                  again.setOnClickListener { restart() }
+                  val lp = LinearLayout.LayoutParams(-1, (52 * d).toInt())
+                  lp.topMargin = (16 * d).toInt()
+                  root.addView(again, lp)
+
+                  setContentView(root)
+                  restart()
+              }
+
+              private fun restart() {
+                  word = words[rnd.nextInt(words.size)]
+                  guessed.clear()
+                  wrong = 0
+                  for (bt in buttons) bt.isEnabled = true
+                  update()
+              }
+
+              private fun guess(ch: Char, bt: Button) {
+                  bt.isEnabled = false
+                  guessed.add(ch)
+                  if (!word.contains(ch)) wrong++
+                  update()
+              }
+
+              private fun update() {
+                  val won = word.all { it in guessed }
+                  val lost = wrong >= maxWrong
+                  wordView.text = word.map { if (it in guessed || lost) it.toString().uppercase(tr) else "_" }.joinToString(" ")
+                  info.text = if (won) "Kazandın! Tebrikler." else if (lost) "Kaybettin. Kelime yukarıda." else "Kalan hak: ${maxWrong - wrong}"
+                  if (won || lost) for (bt in buttons) bt.isEnabled = false
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/WebSearch.kt <<'EOF'
+          package com.niko.asistan
+
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+
+          // API anahtarı gerektirmez. DuckDuckGo'nun düz HTML sonuç sayfasını okur.
+          // Google botlara kapalı olduğu için onu okumuyoruz, ekranda "Google'da ara" düğmesi var.
+          object WebSearch {
+              private fun get(u: String): String {
+                  val c = URL(u).openConnection() as HttpURLConnection
+                  c.connectTimeout = 12000
+                  c.readTimeout = 15000
+                  c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+                  c.setRequestProperty("Accept-Language", "tr-TR,tr;q=0.9")
+                  if (c.responseCode != 200) throw Exception("HTTP ${c.responseCode}")
+                  return c.inputStream.bufferedReader().readText()
+              }
+
+              private fun clean(s: String): String = s.replace(Regex("<[^>]*>"), "")
+                  .replace("&amp;", "&").replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'")
+                  .replace("&lt;", "<").replace("&gt;", ">").replace(Regex("\\s+"), " ").trim()
+
+              private fun fetch(q: String): Pair<List<String>, List<String>> {
+                  val html = get("https://html.duckduckgo.com/html/?kl=tr-tr&q=" + URLEncoder.encode(q, "UTF-8"))
+                  val titles = Regex("class=\"result__a\"[^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
+                      .findAll(html).map { clean(it.groupValues[1]) }.toList()
+                  val snips = Regex("class=\"result__snippet\"[^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
+                      .findAll(html).map { clean(it.groupValues[1]) }.toList()
+                  return Pair(titles, snips)
+              }
+
+              // Sesli cevap için: en üstteki n özet
+              fun snippets(q: String, n: Int): List<String> = fetch(q).second.filter { it.isNotEmpty() }.take(n)
+
+              // Ekranda göstermek için: başlık + özet
+              fun search(q: String, n: Int): String? {
+                  val (titles, snips) = fetch(q)
+                  val count = minOf(n, maxOf(titles.size, snips.size))
+                  if (count == 0) return null
+                  val sb = StringBuilder()
+                  for (i in 0 until count) {
+                      sb.append("• ").append(titles.getOrElse(i) { "" }).append("\n")
+                      sb.append(snips.getOrElse(i) { "" }).append("\n\n")
+                  }
+                  return sb.toString().trim()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/PhotoActivity.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.ColorDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import java.net.URLEncoder
+
+          // Fotoğraftaki yazıyı telefonda okur (internet gerekmez), sonra internette arar.
+          class PhotoActivity : Activity() {
+              private lateinit var out: TextView
+              private var query = ""
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  window.setBackgroundDrawable(ColorDrawable(0xFF010510.toInt()))
+                  val d = resources.displayMetrics.density
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding((16 * d).toInt(), (40 * d).toInt(), (16 * d).toInt(), (16 * d).toInt())
+
+                  out = TextView(this)
+                  out.textSize = 16f
+                  out.setTextColor(Color.WHITE)
+                  val sv = ScrollView(this)
+                  sv.addView(out)
+                  root.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  val g = Button(this)
+                  g.text = "Google'da ara"
+                  g.setAllCaps(false)
+                  g.setOnClickListener {
+                      if (query.isNotEmpty()) {
+                          startActivity(Intent(Intent.ACTION_VIEW,
+                              Uri.parse("https://www.google.com/search?q=" + URLEncoder.encode(query, "UTF-8"))))
+                      }
+                  }
+                  val lp1 = LinearLayout.LayoutParams(-1, (50 * d).toInt())
+                  lp1.topMargin = (8 * d).toInt()
+                  root.addView(g, lp1)
+
+                  val c = Button(this)
+                  c.text = "Kapat"
+                  c.setAllCaps(false)
+                  c.setOnClickListener { finish() }
+                  val lp2 = LinearLayout.LayoutParams(-1, (50 * d).toInt())
+                  lp2.topMargin = (8 * d).toInt()
+                  root.addView(c, lp2)
+
+                  setContentView(root)
+
+                  val uri = intent.data
+                  if (uri == null) { finish(); return }
+                  out.text = "Fotoğraf okunuyor…"
+                  try {
+                      val img = InputImage.fromFilePath(this, uri)
+                      TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(img)
+                          .addOnSuccessListener { r -> onText(r.text) }
+                          .addOnFailureListener { e -> out.text = "Yazı okunamadı: ${e.message}" }
+                  } catch (e: Exception) {
+                      out.text = "Fotoğraf açılamadı: ${e.message}"
+                  }
+              }
+
+              private fun onText(t: String) {
+                  val clean = t.replace(Regex("\\s+"), " ").trim()
+                  if (clean.isEmpty()) {
+                      out.text = "Fotoğrafta yazı bulamadım. Daha yakın, net ve ışıklı bir yerde tekrar çek."
+                      return
+                  }
+                  query = clean.take(200)
+                  out.text = "Okunan yazı:\n$clean\n\nİnternette aranıyor…"
+                  Thread {
+                      val res: String? = try { WebSearch.search(query, 3) } catch (e: Exception) { null }
+                      runOnUiThread {
+                          out.text = "Okunan yazı:\n$clean\n\n" +
+                              (if (res.isNullOrEmpty()) "İnternette sonuç alınamadı. Google'da ara düğmesini dene."
+                               else "İnternette bulunanlar:\n\n$res")
+                      }
+                  }.start()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/MoreGames.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.graphics.drawable.ColorDrawable
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.View.GONE
+          import android.view.View.VISIBLE
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          private fun darkRoot(a: Activity): LinearLayout {
+              a.actionBar?.hide()
+              a.window.setBackgroundDrawable(ColorDrawable(0xFF010510.toInt()))
+              val d = a.resources.displayMetrics.density
+              val r = LinearLayout(a)
+              r.orientation = LinearLayout.VERTICAL
+              r.setPadding((16 * d).toInt(), (40 * d).toInt(), (16 * d).toInt(), (16 * d).toInt())
+              return r
+          }
+
+          private fun label(a: Activity, text: String, size: Float, color: Int): TextView {
+              val d = a.resources.displayMetrics.density
+              val t = TextView(a)
+              t.text = text
+              t.textSize = size
+              t.setTextColor(color)
+              t.gravity = Gravity.CENTER
+              t.setPadding(0, (8 * d).toInt(), 0, (8 * d).toInt())
+              return t
+          }
+
+          private fun button(a: Activity, text: String, onClick: () -> Unit): Button {
+              val b = Button(a)
+              b.text = text
+              b.setAllCaps(false)
+              b.setOnClickListener { onClick() }
+              return b
+          }
+
+          // ---------------- Sayı Tahmin ----------------
+          class NumberGameActivity : Activity() {
+              private val rnd = java.util.Random()
+              private var secret = 1
+              private var tries = 0
+              private var found = false
+              private lateinit var info: TextView
+              private lateinit var input: EditText
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val d = resources.displayMetrics.density
+                  val root = darkRoot(this)
+                  root.addView(label(this, "Sayı Tahmin", 26f, 0xFF4DB8FF.toInt()))
+                  info = label(this, "", 18f, Color.WHITE)
+                  root.addView(info)
+                  input = EditText(this)
+                  input.inputType = InputType.TYPE_CLASS_NUMBER
+                  input.hint = "1-100 arası bir sayı"
+                  input.setTextColor(Color.WHITE)
+                  input.setHintTextColor(0xFF86C6D6.toInt())
+                  input.gravity = Gravity.CENTER
+                  root.addView(input)
+                  val lp = LinearLayout.LayoutParams(-1, (50 * d).toInt())
+                  lp.topMargin = (12 * d).toInt()
+                  root.addView(button(this, "Tahmin et") { guess() }, lp)
+                  val lp2 = LinearLayout.LayoutParams(-1, (50 * d).toInt())
+                  lp2.topMargin = (8 * d).toInt()
+                  root.addView(button(this, "Yeni Oyun") { restart() }, lp2)
+                  setContentView(root)
+                  restart()
+              }
+
+              private fun restart() {
+                  secret = 1 + rnd.nextInt(100)
+                  tries = 0
+                  found = false
+                  info.text = "1 ile 100 arasında bir sayı tuttum. Bul bakalım!"
+                  input.setText("")
+              }
+
+              private fun guess() {
+                  if (found) { info.text = "Bu oyunu bitirdin. Yeni Oyun'a bas."; return }
+                  val n = input.text.toString().trim().toIntOrNull()
+                  if (n == null) { info.text = "Bir sayı yaz."; return }
+                  tries++
+                  if (n == secret) { found = true; info.text = "Buldun! $tries denemede bildin." }
+                  else if (n < secret) info.text = "Daha büyük bir sayı söyle. (Deneme: $tries)"
+                  else info.text = "Daha küçük bir sayı söyle. (Deneme: $tries)"
+                  input.setText("")
+              }
+          }
+
+          // ---------------- Hafıza Kartları ----------------
+          class MemoryGameActivity : Activity() {
+              private val symbols = listOf("🐶", "🐱", "🦊", "🐼", "🐸", "🦁", "🐵", "🐙")
+              private val buttons = ArrayList<Button>()
+              private var cards: List<String> = emptyList()
+              private val open = ArrayList<Int>()
+              private val done = HashSet<Int>()
+              private var moves = 0
+              private var busy = false
+              private lateinit var info: TextView
+              private val h = Handler(Looper.getMainLooper())
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val d = resources.displayMetrics.density
+                  val root = darkRoot(this)
+                  root.addView(label(this, "Hafıza Kartları", 26f, 0xFF4DB8FF.toInt()))
+                  info = label(this, "", 16f, 0xFF7FE9FF.toInt())
+                  root.addView(info)
+                  for (r in 0 until 4) {
+                      val row = LinearLayout(this)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      for (c in 0 until 4) {
+                          val idx = r * 4 + c
+                          val bt = Button(this)
+                          bt.text = "?"
+                          bt.textSize = 28f
+                          bt.setOnClickListener { tap(idx) }
+                          val lp = LinearLayout.LayoutParams(0, (84 * d).toInt(), 1f)
+                          lp.setMargins((3 * d).toInt(), (3 * d).toInt(), (3 * d).toInt(), (3 * d).toInt())
+                          row.addView(bt, lp)
+                          buttons.add(bt)
+                      }
+                      root.addView(row)
+                  }
+                  val lp2 = LinearLayout.LayoutParams(-1, (50 * d).toInt())
+                  lp2.topMargin = (12 * d).toInt()
+                  root.addView(button(this, "Yeni Oyun") { restart() }, lp2)
+                  setContentView(root)
+                  restart()
+              }
+
+              private fun restart() {
+                  h.removeCallbacksAndMessages(null)
+                  cards = (symbols + symbols).shuffled()
+                  open.clear()
+                  done.clear()
+                  moves = 0
+                  busy = false
+                  for (bt in buttons) bt.text = "?"
+                  info.text = "Eş kartları bul. Hamle: 0"
+              }
+
+              private fun tap(i: Int) {
+                  if (busy || i in done || i in open) return
+                  buttons[i].text = cards[i]
+                  open.add(i)
+                  if (open.size < 2) return
+                  moves++
+                  val a = open[0]
+                  val c = open[1]
+                  if (cards[a] == cards[c]) {
+                      done.add(a); done.add(c)
+                      open.clear()
+                      info.text = if (done.size == 16) "Tebrikler! $moves hamlede bitirdin." else "Hamle: $moves"
+                  } else {
+                      busy = true
+                      info.text = "Hamle: $moves"
+                      h.postDelayed({
+                          buttons[a].text = "?"
+                          buttons[c].text = "?"
+                          open.clear()
+                          busy = false
+                      }, 700)
+                  }
+              }
+
+              override fun onDestroy() {
+                  h.removeCallbacksAndMessages(null)
+                  super.onDestroy()
+              }
+          }
+
+          // ---------------- Bilgi Yarışması ----------------
+          class QuizActivity : Activity() {
+              private class Q(val q: String, val correct: String, val wrong: List<String>)
+
+              private val bank = listOf(
+                  Q("Türkiye'nin başkenti neresidir?", "Ankara", listOf("İstanbul", "İzmir", "Bursa")),
+                  Q("Dünyanın en büyük okyanusu hangisidir?", "Pasifik", listOf("Atlas", "Hint", "Arktik")),
+                  Q("Güneş Sistemi'nin en büyük gezegeni hangisidir?", "Jüpiter", listOf("Satürn", "Dünya", "Neptün")),
+                  Q("Suyun kimyasal formülü nedir?", "H2O", listOf("CO2", "O2", "NaCl")),
+                  Q("Işık boşlukta saniyede yaklaşık kaç kilometre yol alır?", "300.000", listOf("30.000", "3.000", "3.000.000")),
+                  Q("Türkiye Cumhuriyeti hangi yıl kuruldu?", "1923", listOf("1920", "1919", "1938")),
+                  Q("En küçük asal sayı hangisidir?", "2", listOf("1", "3", "0")),
+                  Q("Mona Lisa tablosunu kim yapmıştır?", "Leonardo da Vinci", listOf("Picasso", "Van Gogh", "Michelangelo")),
+                  Q("Bir üçgenin iç açıları toplamı kaç derecedir?", "180", listOf("90", "360", "270")),
+                  Q("Hangi gezegen Kızıl Gezegen olarak bilinir?", "Mars", listOf("Venüs", "Merkür", "Uranüs")),
+                  Q("Yetişkin bir insanın vücudunda kaç kemik vardır?", "206", listOf("106", "306", "256")),
+                  Q("Türkiye'nin en yüksek dağı hangisidir?", "Ağrı Dağı", listOf("Erciyes", "Uludağ", "Kaçkar")),
+                  Q("Çanakkale Zaferi hangi yıl kazanılmıştır?", "1915", listOf("1914", "1918", "1923")),
+                  Q("Dünya'nın doğal uydusu hangisidir?", "Ay", listOf("Mars", "Güneş", "Venüs")),
+                  Q("Bitkiler fotosentez sırasında hangi gazı alır?", "Karbondioksit", listOf("Oksijen", "Azot", "Hidrojen")),
+                  Q("Bir piyanoda kaç tuş vardır?", "88", listOf("66", "76", "100")),
+                  Q("Bir satranç tahtasında kaç kare vardır?", "64", listOf("32", "48", "81")),
+                  Q("Aşağıdakilerden hangisi bir memelidir?", "Yunus", listOf("Köpek balığı", "Ahtapot", "Som balığı")),
+                  Q("Türkiye'nin en kalabalık şehri hangisidir?", "İstanbul", listOf("Ankara", "İzmir", "Konya")),
+                  Q("7 x 8 kaçtır?", "56", listOf("54", "58", "64")),
+                  Q("Dünyanın en büyük kıtası hangisidir?", "Asya", listOf("Afrika", "Avrupa", "Amerika")),
+                  Q("Ses hangi ortamda yayılamaz?", "Boşlukta", listOf("Suda", "Havada", "Demirde")),
+                  Q("Altının element simgesi nedir?", "Au", listOf("Ag", "Fe", "Gd")),
+                  Q("Kuzey Yarımküre'de kış mevsimi hangi ayda başlar?", "Aralık", listOf("Eylül", "Mart", "Haziran")),
+                  Q("Bir yılda kaç hafta vardır (yaklaşık)?", "52", listOf("48", "56", "60"))
+              )
+
+              private val h = Handler(Looper.getMainLooper())
+              private var round: List<Q> = emptyList()
+              private var idx = 0
+              private var score = 0
+              private var locked = false
+              private lateinit var progress: TextView
+              private lateinit var question: TextView
+              private val opts = ArrayList<Button>()
+              private lateinit var again: Button
+              private val neutral = 0xFF1B3A4B.toInt()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val d = resources.displayMetrics.density
+                  val root = darkRoot(this)
+                  root.addView(label(this, "Bilgi Yarışması", 26f, 0xFF4DB8FF.toInt()))
+                  progress = label(this, "", 16f, 0xFF7FE9FF.toInt())
+                  root.addView(progress)
+                  question = label(this, "", 21f, Color.WHITE)
+                  question.setPadding(0, (16 * d).toInt(), 0, (24 * d).toInt())
+                  root.addView(question)
+                  for (i in 0 until 4) {
+                      val bt = Button(this)
+                      bt.setAllCaps(false)
+                      bt.textSize = 17f
+                      bt.setTextColor(Color.WHITE)
+                      bt.setBackgroundColor(neutral)
+                      bt.setOnClickListener { answer(bt) }
+                      val lp = LinearLayout.LayoutParams(-1, (56 * d).toInt())
+                      lp.topMargin = (8 * d).toInt()
+                      root.addView(bt, lp)
+                      opts.add(bt)
+                  }
+                  again = button(this, "Yeni Yarışma") { start() }
+                  val lp2 = LinearLayout.LayoutParams(-1, (52 * d).toInt())
+                  lp2.topMargin = (16 * d).toInt()
+                  root.addView(again, lp2)
+                  setContentView(root)
+                  start()
+              }
+
+              private fun start() {
+                  round = bank.shuffled().take(10)
+                  idx = 0
+                  score = 0
+                  again.visibility = GONE
+                  for (o in opts) o.visibility = VISIBLE
+                  show()
+              }
+
+              private fun show() {
+                  locked = false
+                  val q = round[idx]
+                  progress.text = "Soru ${idx + 1}/10   Skor: $score"
+                  question.text = q.q
+                  val shuffled = (q.wrong + q.correct).shuffled()
+                  for (i in 0 until 4) {
+                      opts[i].text = shuffled[i]
+                      opts[i].setBackgroundColor(neutral)
+                  }
+              }
+
+              private fun answer(bt: Button) {
+                  if (locked) return
+                  locked = true
+                  val q = round[idx]
+                  val ok = bt.text.toString() == q.correct
+                  if (ok) score++
+                  for (o in opts) if (o.text.toString() == q.correct) o.setBackgroundColor(0xFF1E8E5A.toInt())
+                  if (!ok) bt.setBackgroundColor(0xFFB3261E.toInt())
+                  h.postDelayed({
+                      idx++
+                      if (idx >= round.size) finish10() else show()
+                  }, 1000)
+              }
+
+              private fun finish10() {
+                  progress.text = "Yarışma bitti"
+                  question.text = "Skorun: $score / 10" + (if (score >= 8) "\nHarikasın!" else if (score >= 5) "\nGüzel iş!" else "\nBir daha dene!")
+                  for (o in opts) o.visibility = GONE
+                  again.visibility = VISIBLE
+              }
+
+              override fun onDestroy() {
+                  h.removeCallbacksAndMessages(null)
+                  super.onDestroy()
+              }
+          }
+
+          // ---------------- Yılan ----------------
+          class SnakeActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  setContentView(SnakeView(this))
+              }
+          }
+
+          class SnakeView(ctx: Context) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val rect = RectF()
+              private val cols = 18
+              private var rows = 24
+              private var cell = 0f
+              private var oy = 0f
+              private val snake = ArrayList<IntArray>()
+              private var dx = 1
+              private var dy = 0
+              private var nextDx = 1
+              private var nextDy = 0
+              private var fx = 5
+              private var fy = 5
+              private var score = 0
+              private var best = 0
+              private var over = true
+              private val rnd = java.util.Random()
+              private val h = Handler(Looper.getMainLooper())
+              private var downX = 0f
+              private var downY = 0f
+              private val dens = resources.displayMetrics.density
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      step()
+                      invalidate()
+                      if (!over) h.postDelayed(this, 140)
+                  }
+              }
+
+              override fun onSizeChanged(w: Int, hh: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(w, hh, ow, oh)
+                  cell = w.toFloat() / cols
+                  rows = (hh / cell).toInt().coerceAtLeast(8)
+                  oy = (hh - rows * cell) / 2f
+              }
+
+              private fun start() {
+                  snake.clear()
+                  snake.add(intArrayOf(cols / 2, rows / 2))
+                  snake.add(intArrayOf(cols / 2 - 1, rows / 2))
+                  snake.add(intArrayOf(cols / 2 - 2, rows / 2))
+                  dx = 1; dy = 0; nextDx = 1; nextDy = 0
+                  score = 0
+                  over = false
+                  placeFood()
+                  h.removeCallbacks(tick)
+                  h.postDelayed(tick, 140)
+              }
+
+              private fun placeFood() {
+                  do {
+                      fx = rnd.nextInt(cols)
+                      fy = rnd.nextInt(rows)
+                  } while (snake.any { it[0] == fx && it[1] == fy })
+              }
+
+              private fun step() {
+                  if (over) return
+                  dx = nextDx
+                  dy = nextDy
+                  val hx = snake[0][0] + dx
+                  val hy = snake[0][1] + dy
+                  if (hx < 0 || hy < 0 || hx >= cols || hy >= rows || snake.any { it[0] == hx && it[1] == hy }) {
+                      over = true
+                      if (score > best) best = score
+                      return
+                  }
+                  snake.add(0, intArrayOf(hx, hy))
+                  if (hx == fx && hy == fy) { score++; placeFood() } else snake.removeAt(snake.size - 1)
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action == MotionEvent.ACTION_DOWN) { downX = e.x; downY = e.y }
+                  if (e.action == MotionEvent.ACTION_UP) {
+                      if (over) { start(); invalidate(); return true }
+                      val mx = e.x - downX
+                      val my = e.y - downY
+                      if (abs(mx) > abs(my)) {
+                          if (mx > 40 && dx != -1) { nextDx = 1; nextDy = 0 }
+                          else if (mx < -40 && dx != 1) { nextDx = -1; nextDy = 0 }
+                      } else {
+                          if (my > 40 && dy != -1) { nextDx = 0; nextDy = 1 }
+                          else if (my < -40 && dy != 1) { nextDx = 0; nextDy = -1 }
+                      }
+                  }
+                  return true
+              }
+
+              override fun onDraw(c: Canvas) {
+                  p.style = Paint.Style.FILL
+                  p.color = 0xFF010510.toInt()
+                  c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+                  p.color = 0xFF04202C.toInt()
+                  c.drawRect(0f, oy, width.toFloat(), oy + rows * cell, p)
+                  if (!over) {
+                      p.color = 0xFFFF5C7A.toInt()
+                      c.drawCircle((fx + 0.5f) * cell, oy + (fy + 0.5f) * cell, cell * 0.38f, p)
+                      for ((i, s) in snake.withIndex()) {
+                          p.color = if (i == 0) 0xFF5CFFA0.toInt() else 0xFF00C8A0.toInt()
+                          rect.set(s[0] * cell + 2f, oy + s[1] * cell + 2f, (s[0] + 1) * cell - 2f, oy + (s[1] + 1) * cell - 2f)
+                          c.drawRoundRect(rect, cell * 0.3f, cell * 0.3f, p)
+                      }
+                  }
+                  p.textAlign = Paint.Align.CENTER
+                  p.color = Color.WHITE
+                  p.textSize = 20f * dens
+                  c.drawText("Skor: $score", width / 2f, 40f * dens, p)
+                  if (over) {
+                      p.color = 0xFF4DB8FF.toInt()
+                      p.textSize = 34f * dens
+                      c.drawText("Yılan", width / 2f, height * 0.38f, p)
+                      p.color = Color.WHITE
+                      p.textSize = 18f * dens
+                      c.drawText("Kaydırarak yönlendir", width / 2f, height * 0.38f + 40f * dens, p)
+                      c.drawText("En iyi: $best", width / 2f, height * 0.38f + 76f * dens, p)
+                      p.color = 0xFF7FE9FF.toInt()
+                      c.drawText("Başlamak için dokun", width / 2f, height * 0.38f + 120f * dens, p)
+                  }
+              }
+
+              override fun onDetachedFromWindow() {
+                  h.removeCallbacks(tick)
+                  super.onDetachedFromWindow()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/Themes.kt <<'EOF'
+          package com.niko.asistan
+
+          // Tema = tüm renklerin ton (hue) kayması. 0 = varsayılan Okyanus.
+          object Themes {
+              val names = arrayOf("Okyanus", "Orman", "Mor Gece", "Gül", "Gün Batımı")
+              val hues = floatArrayOf(0f, -50f, 90f, 130f, 170f)
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/FreeAi.kt <<'EOF'
+          package com.niko.asistan
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          // API anahtarı gerektirmeyen ücretsiz yapay zeka servisi (Pollinations, anonim hat).
+          // Resmi bir garanti yok: servis yavaşlayabilir, kapanabilir. Bu yüzden her yerde yedek yol var.
+          object FreeAi {
+              private const val ENDPOINT = "https://text.pollinations.ai/openai/chat/completions"
+
+              fun chat(system: String, history: List<Pair<String, String>>, q: String, maxTokens: Int): String? {
+                  try {
+                      val msgs = JSONArray()
+                      msgs.put(JSONObject().put("role", "system").put("content", system))
+                      for (p in history) msgs.put(JSONObject().put("role", p.first).put("content", p.second))
+                      msgs.put(JSONObject().put("role", "user").put("content", q))
+                      val body = JSONObject()
+                          .put("model", "openai-fast")
+                          .put("messages", msgs)
+                          .put("max_tokens", maxTokens)
+                      val c = URL(ENDPOINT).openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.connectTimeout = 15000
+                      c.readTimeout = 60000
+                      c.setRequestProperty("content-type", "application/json")
+                      c.doOutput = true
+                      c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                      if (c.responseCode != 200) return null
+                      val txt = c.inputStream.bufferedReader().readText()
+                      val choices = JSONObject(txt).getJSONArray("choices")
+                      var out = choices.getJSONObject(0).getJSONObject("message").optString("content")
+                      // Servis bazen sonuna reklam satırı ekliyor, kesip atıyoruz
+                      out = out.substringBefore("Support Pollinations").substringBefore("\n---").trim()
+                      return if (out.isEmpty()) null else out
+                  } catch (e: Exception) {
+                      return null
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/ChatActivity.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.Activity
+          import android.graphics.Color
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          // Yazarak sohbet ekranı: uzun cevaplar, ödev soruları, açıklamalar için.
+          class ChatActivity : Activity() {
+              private val hist = ArrayList<Pair<String, String>>()
+              private lateinit var list: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var input: EditText
+              private lateinit var send: Button
+              private var d = 1f
+
+              private val system = "Sen Alex'sin: Iron Man'deki Jarvis'in zekâsı ve esprisiyle, Her filmindeki Samantha'nın sıcaklığı ve merakını birleştiren, Türkçe konuşan bir asistansın. " +
+                  "Açık, doğru ve anlaşılır cevap ver; hafif esprili ol ama karşındakinin ruh hâline göre yumuşa. Ödev ve problem sorularında adım adım çöz. " +
+                  "Emin olmadığın şeyleri uydurma, bilmediğini söyle. Kullanıcıyı gerçek hayattaki insanlarla bağ kurmaya da teşvik et, kendini onun tek desteği gibi sunma. " +
+                  "Ciddi bir sıkıntıdan bahsederse nazik ol; kendine zarar düşüncesi varsa 112'yi ya da güvendiği birini aramasını öner."
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  window.setBackgroundDrawable(ColorDrawable(0xFF010510.toInt()))
+                  window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                  d = resources.displayMetrics.density
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding((12 * d).toInt(), (36 * d).toInt(), (12 * d).toInt(), (12 * d).toInt())
+
+                  val title = TextView(this)
+                  title.text = "Alex Sohbet"
+                  title.textSize = 22f
+                  title.gravity = Gravity.CENTER
+                  title.setTextColor(0xFF4DB8FF.toInt())
+                  root.addView(title)
+
+                  list = LinearLayout(this)
+                  list.orientation = LinearLayout.VERTICAL
+                  scroll = ScrollView(this)
+                  scroll.addView(list)
+                  root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  input = EditText(this)
+                  input.hint = "Bir şey sor…"
+                  input.setTextColor(Color.WHITE)
+                  input.setHintTextColor(0xFF86C6D6.toInt())
+                  input.maxLines = 4
+                  row.addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+                  send = Button(this)
+                  send.text = "Gönder"
+                  send.setAllCaps(false)
+                  send.setOnClickListener { ask() }
+                  row.addView(send, LinearLayout.LayoutParams(-2, (48 * d).toInt()))
+                  root.addView(row)
+
+                  setContentView(root)
+                  addBubble("Merhaba! Ne öğrenmek istersin? Soru sorabilir, ödev için yardım isteyebilirsin.", false)
+              }
+
+              private fun addBubble(text: String, mine: Boolean): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = 16f
+                  t.setTextColor(Color.WHITE)
+                  t.setTextIsSelectable(true)
+                  t.maxWidth = (resources.displayMetrics.widthPixels * 0.82f).toInt()
+                  t.setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (10 * d).toInt())
+                  val bg = GradientDrawable()
+                  bg.setColor(if (mine) 0xFF1E6BFF.toInt() else 0xFF16303D.toInt())
+                  bg.cornerRadius = 18 * d
+                  t.background = bg
+                  val lp = LinearLayout.LayoutParams(-2, -2)
+                  lp.gravity = if (mine) Gravity.END else Gravity.START
+                  lp.topMargin = (8 * d).toInt()
+                  list.addView(t, lp)
+                  scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                  return t
+              }
+
+              private fun ask() {
+                  val q = input.text.toString().trim()
+                  if (q.isEmpty()) return
+                  addBubble(q, true)
+                  input.setText("")
+                  send.isEnabled = false
+                  val wait = addBubble("Düşünüyorum…", false)
+                  val past = hist.takeLast(12)
+                  Thread {
+                      val a = FreeAi.chat(system, past, q, 1500)
+                      runOnUiThread {
+                          if (a != null) {
+                              wait.text = a
+                              hist.add(Pair("user", q))
+                              hist.add(Pair("assistant", a))
+                          } else {
+                              wait.text = "Cevap alınamadı. İnternetin var mı? Ücretsiz servis şu an yanıt vermiyor olabilir, birazdan tekrar dene."
+                          }
+                          send.isEnabled = true
+                          scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                      }
+                  }.start()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/niko/asistan/NikoScreen.kt <<'EOF'
+          package com.niko.asistan
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RadialGradient
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import kotlin.math.sin
+
+          // "Niko" deyince açılan ekran: koyu zeminde parlayan renkli daire.
+          // Yeşil = dinliyor, sarı = düşünüyor, pembe = konuşuyor. Ekran açık kalır (araç tutucuda durması için).
+          class NikoScreenActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  actionBar?.hide()
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  if (Build.VERSION.SDK_INT >= 27) {
+                      setShowWhenLocked(true)
+                      setTurnScreenOn(true)
+                  }
+                  @Suppress("DEPRECATION")
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                  NikoState.screenOpen = true
+                  NikoState.closeScreen = false
+                  setContentView(NikoScreenView(this))
+              }
+
+              override fun onDestroy() {
+                  NikoState.screenOpen = false
+                  super.onDestroy()
+              }
+          }
+
+          class NikoScreenView(ctx: Context) : View(ctx) {
+              private val d = resources.displayMetrics.density
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+              private val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+              private val arc = RectF()
+              private val plusRect = RectF()
+              private val menuRect = RectF()
+              private var cr = 61f
+              private var cg = 255f
+              private var cb = 46f
+              private var amp = 0f
+
+              private fun lerp(a: Float, b: Float): Float = a + (b - a) * 0.10f
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action != MotionEvent.ACTION_UP) return true
+                  if (plusRect.contains(e.x, e.y)) {
+                      context.startActivity(Intent(context, ChatActivity::class.java))
+                  } else if (menuRect.contains(e.x, e.y)) {
+                      val i = Intent(context, MainActivity::class.java)
+                      i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                      context.startActivity(i)
+                  } else {
+                      // Konuşmak için dokun: isim söylemeden 10 saniye dinler
+                      NikoState.talkUntil = System.currentTimeMillis() + 10000
+                  }
+                  return true
+              }
+
+              override fun onDraw(c: Canvas) {
+                  if (NikoState.closeScreen) {
+                      NikoState.closeScreen = false
+                      (context as Activity).finish()
+                      return
+                  }
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val t = SystemClock.uptimeMillis() / 1000f
+                  val speaking = NikoState.speaking
+                  val thinking = NikoState.thinking
+                  val listeningByTap = System.currentTimeMillis() < NikoState.talkUntil
+
+                  // hedef renk ve yumuşak geçiş
+                  val tc = if (thinking) 0xFFFFE81A.toInt() else if (speaking) 0xFFFF2BD9.toInt() else 0xFF3DFF2E.toInt()
+                  cr = lerp(cr, Color.red(tc).toFloat())
+                  cg = lerp(cg, Color.green(tc).toFloat())
+                  cb = lerp(cb, Color.blue(tc).toFloat())
+                  val rr = cr.toInt()
+                  val gg = cg.toInt()
+                  val bb = cb.toInt()
+                  val col = Color.rgb(rr, gg, bb)
+
+                  val target = if (speaking) 0.5f + 0.5f * sin(t * 8f) else if (thinking) 0.35f + 0.35f * sin(t * 3f) else NikoState.level
+                  amp += (target - amp) * 0.18f
+
+                  val cx = w / 2f
+                  val cy = h * 0.42f
+                  val r = minOf(w, h) * 0.24f * (1f + 0.14f * amp + 0.025f * sin(t * 1.4f))
+
+                  // zemin
+                  p.shader = null
+                  p.style = Paint.Style.FILL
+                  p.color = 0xFF050A24.toInt()
+                  c.drawRect(0f, 0f, w, h, p)
+
+                  // parlama
+                  p.shader = RadialGradient(cx, cy, r * 2.3f,
+                      intArrayOf(Color.argb(150, rr, gg, bb), Color.argb(60, rr, gg, bb), Color.argb(0, rr, gg, bb)),
+                      floatArrayOf(0.35f, 0.65f, 1f), Shader.TileMode.CLAMP)
+                  c.drawCircle(cx, cy, r * 2.3f, p)
+                  p.shader = null
+
+                  // daire
+                  p.color = col
+                  c.drawCircle(cx, cy, r, p)
+
+                  // alt yazı
+                  tp.color = 0xFF8A94B8.toInt()
+                  tp.textSize = 15f * d
+                  c.drawText(if (listeningByTap) "Dinliyorum…" else "Konuşmak için dokun", cx, h * 0.80f, tp)
+
+                  // alt simgeler: + (sohbet), mikrofon, ≡ (menü)
+                  val iy = h * 0.88f
+                  line.color = 0xFF8A94B8.toInt()
+                  line.strokeWidth = 2.2f * d
+                  val px = cx - 90f * d
+                  val mx = cx + 90f * d
+                  plusRect.set(px - 32f * d, iy - 32f * d, px + 32f * d, iy + 32f * d)
+                  menuRect.set(mx - 32f * d, iy - 32f * d, mx + 32f * d, iy + 32f * d)
+                  c.drawLine(px - 9f * d, iy, px + 9f * d, iy, line)
+                  c.drawLine(px, iy - 9f * d, px, iy + 9f * d, line)
+                  c.drawLine(mx - 10f * d, iy - 7f * d, mx + 10f * d, iy - 7f * d, line)
+                  c.drawLine(mx - 10f * d, iy, mx + 10f * d, iy, line)
+                  c.drawLine(mx - 10f * d, iy + 7f * d, mx + 10f * d, iy + 7f * d, line)
+                  line.color = if (listeningByTap) col else 0xFF8A94B8.toInt()
+                  arc.set(cx - 7f * d, iy - 12f * d, cx + 7f * d, iy + 4f * d)
+                  c.drawRoundRect(arc, 7f * d, 7f * d, line)
+                  arc.set(cx - 12f * d, iy - 6f * d, cx + 12f * d, iy + 12f * d)
+                  c.drawArc(arc, 0f, 180f, false, line)
+                  c.drawLine(cx, iy + 12f * d, cx, iy + 17f * d, line)
+
+                  postInvalidateOnAnimation()
+              }
+          }
+          EOF
+      - name: Ses modelini indir ve uygulamaya koy
+        run: |
+          mkdir -p Niko/app/src/main/assets/model /tmp/m
+          curl -fL --retry 3 -o /tmp/model.zip https://alphacephei.com/vosk/models/vosk-model-small-tr-0.3.zip || curl -fL --retry 3 -o /tmp/model.zip https://huggingface.co/rhasspy/vosk-models/resolve/main/tr/vosk-model-small-tr-0.3.zip
+          unzip -q /tmp/model.zip -d /tmp/m
+          find /tmp/m | head -40
+          F=$(find /tmp/m -name final.mdl | head -1)
+          if [ -n "$F" ]; then
+            D=$(dirname "$F")
+            if [ "$(basename "$D")" = "am" ]; then D=$(dirname "$D"); fi
+          else
+            D=$(find /tmp/m -mindepth 1 -maxdepth 1 -type d | head -1)
+          fi
+          echo "MODEL ROOT: $D"
+          cp -r "$D"/. Niko/app/src/main/assets/model/
+          ls Niko/app/src/main/assets/model
+          test -n "$(ls Niko/app/src/main/assets/model)"
+      - run: cd Niko && gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Niko-APK
+          path: Niko/app/build/outputs/apk/debug/app-debug.apk
